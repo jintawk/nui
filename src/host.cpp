@@ -25,6 +25,7 @@
 #include <deque>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <new>
 #include <set>
 #include <string>
@@ -1158,15 +1159,16 @@ int __cdecl l_start(lua_State* L) {
         // a module holds this window type's atlas already: load the metrics and the recipe only
         std::uint64_t const install = nc_hash_path(ffxi.c_str());
         bool const pixels = !nc_has(atlas_key(g_window_type, install));
-        auto* fresh = new Assets();
+        // owned until it is swapped in, so a throw from load (out of memory) frees it on the way to
+        // the barrier (1.3.1, review R2: it leaked, with its 2 MiB atlas)
+        std::unique_ptr<Assets> fresh(new Assets());
         if (!fresh->load(ffxi, g_window_type, 39542, pixels)) {
             std::string const msg = "assets missing: " + fresh->log;
-            delete fresh;
             return failed(msg.c_str());
         }
         wlock();
         Assets* old = g_assets;
-        g_assets = fresh;
+        g_assets = fresh.release();
         g_ffxi = ffxi;
         g_store.ffxi = ffxi;
         g_store.install = install;
@@ -1558,20 +1560,26 @@ int __cdecl l_wintype(lua_State* L) {
     // not decoded: no sweep can release it before this module's frame attaches it (1.2.0 decoded
     // every time for that reason: a run of type switches leaves unheld atlases over the budget).
     // Otherwise decoded here, as before (a window type switch is rare; the frame needs the atlas).
-    NcRef held;
+    NcRef held {nullptr, -1, 0, 0, 0, 0};
 #if defined(NUI_FAULT_ALWAYS_DECODE)      // self-test: 1.2.0
     bool const hit = false;
 #else
     bool const hit = nc_hold(atlas_key(int(n), g_store.install), &held) == NC_HIT;
 #endif
-    auto* fresh = new Assets();
+    // 1.3.1 (review R2): a throw before the swap below (out of memory in the load or a layer rebuild)
+    // frees the new Assets and gives the hold back on the way to the barrier; both used to stay until
+    // stop(). On every other path the hold is already given back or swapped by then, and this is a no-op.
+    struct GiveBack {
+        NcRef& ref;
+        ~GiveBack() { nc_release(ref); }
+    } give_back {held};
+    std::unique_ptr<Assets> fresh(new Assets());
     bool const pixels = !hit;
     long long const d0 = qpc();
     // 1.2.10: the window art no longer has to be there (ui.cpp draws a plain frame without it), so
     // a type whose DAT cannot be read is still switched to rather than refused
     if (!fresh->load(g_ffxi, int(n), 39542, pixels)) {
         std::string const msg = "wintype: assets missing: " + fresh->log;
-        delete fresh;
         nc_release(held);
         return nil_why(L, msg.c_str());
     }
@@ -1591,7 +1599,7 @@ int __cdecl l_wintype(lua_State* L) {
         }
     wlock();
     Assets* old = g_assets;
-    g_assets = fresh;
+    g_assets = fresh.release();
     g_window_type = int(n);
     std::swap(g_atlas_held, held);       // the previous type's hold, if never attached, is given back below
     nc_release(held);
