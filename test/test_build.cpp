@@ -1154,9 +1154,14 @@ void format_checks(std::string const& install, std::string const& dir) {
 // indices, so it decodes to the game's texels exactly), an uncompressed one texel by texel. The two
 // sprite sheets are scaled with their art or left alone. Each copy must load to exactly what this
 // install loads to: the atlas texel for texel, the frame recipe in the game's texels, the glyphs, the
-// widths and the log, decoded and measured only, in window type 6 at every scale and in all eight at
-// 8x. A texture at 3 times is refused by its size, an HD texture cut short by its bytes. The time of a
-// stock and an 8x load is printed: the render thread's fallback (create_atlas_body) runs the same load.
+// widths and the log, in all eight window types at every scale, decoded, and measured only in type 6.
+// The game's own win00 lets its rules run past their textures (80 x 5 on a 32 x 32 hfr1), so the
+// sheet left alone is the case a decision on every axis gets wrong (NUI_FAULT_HD_BOTH_AXES); the
+// stock extents on the axes that decide are asserted for all eight types and the menu DAT. A real
+// pack's shape: newtex alone at 4x, the rest at the game's size, the sheet left alone (and the same
+// with newtex's rectangles scaled). A texture at 3 times is refused by its size and an HD texture
+// cut short by its bytes. The time of a stock and an 8x load is printed: the render thread's
+// fallback (create_atlas_body) runs the same load.
 //
 //   test_build hdinstall <install> <out dir> [scale]
 // writes the copy at that scale (default 8) with the five item DATs test_render's icons come from, so
@@ -1312,6 +1317,7 @@ struct Opts {
     int s = 8;                  // every piece's scale
     bool sheets = true;         // scale the sheets with it
     int newtex_s = 0;           // > 0: newtex alone at this scale, the rest as the game's
+    bool newtex_sheet = false;  // with newtex_s: newtex's rectangles in win00 scaled with it
     bool cut = false;           // newtex last in its DAT, its pixels cut short
 };
 
@@ -1345,6 +1351,8 @@ bool hd_dat(Bytes const& dat, bool menu, Opts const& o, Bytes& out, std::string&
         } else if (type == 0x31 && o.sheets && o.s > 1 && !o.newtex_s) {
             if (!menu && name_at(c, 16, "menu    win00   ")) scale_sheet(n, o.s, {kWinTex[0], kWinTex[1], kWinTex[2], kWinTex[3]});
             if (menu && name_at(c, 16, "font    fontshp ")) scale_sheet(n, o.s, {"font    font    "});
+        } else if (type == 0x31 && o.newtex_s && o.newtex_sheet && !menu && name_at(c, 16, "menu    win00   ")) {
+            scale_sheet(n, o.newtex_s, {kWinTex[0]});
         }
         out.insert(out.end(), n.begin(), n.end());
     }
@@ -1474,15 +1482,55 @@ void hd_checks(std::string const& install, std::string const& dir) {
         fail("hd", "the stock install does not load every piece: " + stock[6].log);
         return;
     }
+    // The rule's precondition (assets.cpp, unscale_sheet): on each deciding axis the stock recipe's
+    // largest extent E is in (size / 2, size], so a sheet scaled by 2 or more ends past the size and
+    // one left alone does not. Read straight from the DATs, for every type and the menu DAT.
+    struct Axis { char const* sheet; char const* tex; int w, h; bool du, dv; };
+    static Axis const kAxes[] = {
+        {"menu    win00   ", "menu    newtex  ", 128, 128, true, true}, {"menu    win00   ", "menu    hfr1    ", 32, 32, false, true},
+        {"menu    win00   ", "menu    vfr1    ", 32, 32, true, false}, {"menu    win00   ", "menu    corner  ", 32, 32, true, true},
+        {"font    fontshp ", "font    font    ", 256, 256, true, true}};
+    for (int t = 1; t <= 9; ++t) {
+        Bytes tail;
+        std::vector<Bytes> const cs = chunks_of(file_bytes(dat_of(install, t <= 8 ? unsigned(13 + t) : 39542u)), tail);
+        for (Axis const& ax : kAxes) {
+            if ((t <= 8) != (std::strcmp(ax.sheet, "menu    win00   ") == 0)) continue;
+            int eu = 0, ev = 0;
+            for (Bytes const& c : cs) {
+                if ((rd32(c, 4) & 0x7F) != 0x31 || !name_at(c, 16, ax.sheet)) continue;
+                std::size_t p = 32;
+                p += 1 + 16 * std::size_t(c[p]);
+                unsigned const n = c[p] | (c[p + 1] << 8);
+                p += 2;
+                for (unsigned i = 0; i < n && p < c.size(); ++i) {
+                    unsigned const nq = c[p++];
+                    for (unsigned k = 0; k < nq && p + 61 <= c.size(); ++k, p += 61) {
+                        if (!tex_is(&c[p + 45], ax.tex)) continue;
+                        std::uint16_t w, h, u, v;
+                        std::memcpy(&w, &c[p + 16], 2);
+                        std::memcpy(&h, &c[p + 18], 2);
+                        std::memcpy(&u, &c[p + 20], 2);
+                        std::memcpy(&v, &c[p + 22], 2);
+                        eu = std::max(eu, u + w);
+                        ev = std::max(ev, v + h);
+                    }
+                }
+            }
+            bool const ok = (!ax.du || (eu * 2 > ax.w && eu <= ax.w)) && (!ax.dv || (ev * 2 > ax.h && ev <= ax.h));
+            if (!ok)
+                fail("hd", std::string(ax.sheet) + " " + ax.tex + (t <= 8 ? " in window type " + std::to_string(t) : std::string()) +
+                               ": stock extent " + std::to_string(eu) + " x " + std::to_string(ev) + " of " + std::to_string(ax.w) +
+                               " x " + std::to_string(ax.h) + " is outside (size / 2, size] on a deciding axis");
+        }
+    }
     int loads = 0;
     std::string hd8;
     for (int s : {2, 4, 8})
         for (bool sheets : {true, false}) {
             std::string const tag = std::to_string(s) + "x, sheets " + (sheets ? "scaled" : "left alone");
             std::string const inst = dir + "hd" + std::to_string(s) + (sheets ? "s" : "a") + "\\";
-            bool const all = s == 8 && sheets;
-            std::vector<int> types = {6};
-            if (all) types = {1, 2, 3, 4, 5, 6, 7, 8};
+            bool const keep = s == 8 && sheets;          // timed below
+            std::vector<int> const types = {1, 2, 3, 4, 5, 6, 7, 8};
             Opts o;
             o.s = s;
             o.sheets = sheets;
@@ -1498,7 +1546,7 @@ void hd_checks(std::string const& install, std::string const& dir) {
                     ++loads;
                 }
             }
-            if (all) hd8 = inst;
+            if (keep) hd8 = inst;
             else rm_tree(inst);
         }
     // 3 times is not a scale a pack makes: refused by its size, the rest still loads
@@ -1512,6 +1560,24 @@ void hd_checks(std::string const& install, std::string const& dir) {
             a.load(inst, 6, 39542, true);
             if (a.have_window || a.log.find("newtex 384x384 not 128x128") == std::string::npos || !a.have_moji || !a.title_ok())
                 fail("hd", "3x newtex not refused by its size, or the rest did not load: " + a.log);
+        }
+        rm_tree(inst);
+    }
+    // A real pack's shape: newtex alone at 4x, hfr1, vfr1 and corner at the game's size. With the sheet left
+    // alone (that pack) and with newtex's rectangles scaled with it, every type must load as the stock one.
+    for (bool sheet : {false, true}) {
+        std::string const tag = std::string("newtex alone at 4x, its rectangles ") + (sheet ? "scaled" : "left alone");
+        std::string const inst = dir + (sheet ? "hdn4s" : "hdn4a") + "\\";
+        std::vector<int> const types = {1, 2, 3, 4, 5, 6, 7, 8};
+        Opts o;
+        o.newtex_s = 4;
+        o.newtex_sheet = sheet;
+        if (!write_install(install, inst, o, types, false, why)) { fail("hd", tag + ": " + why); continue; }
+        for (int t : types) {
+            Assets a;
+            a.load(inst, t, 39542, true);
+            same(tag + ", window type " + std::to_string(t), stock[t], a);
+            ++loads;
         }
         rm_tree(inst);
     }

@@ -7,7 +7,10 @@
 // alone, and with the atlas decoded or only measured (a module that finds the atlas in the shared cache). The DXT
 // textures are enlarged inside their blocks, so the decoded texels are the stock ones exactly. Also: a texture at
 // 3 times is refused, an HD texture whose pixels run past the end of its DAT is refused rather than read, the box
-// filter weights colour by alpha, and a block with no opaque texel keeps its colour.
+// filter weights colour by alpha, and a block with no opaque texel keeps its colour. The recipe has the game's own
+// shape: its body is the whole newtex, and its rules tile, running past their 32 x 32 textures (80 x 5 on hfr1,
+// 5 x 80 on vfr1), so a sheet left alone is not mistaken for a scaled one. A real pack's shape, newtex alone at 4x and
+// the sheet left alone, loads as the stock art.
 //
 //   sh test/hd_linux/run.sh
 #include "assets.hpp"
@@ -273,10 +276,10 @@ Art stock_art() {
                {quad("menu    vfr1    ", 0, 0, 32, 32)},
                {quad("menu    corner  ", 0, 0, 32, 32)},
                {quad("menu    newtex  ", 16, 8, 32, 40), quad("menu    hfr1    ", 4, 0, 8, 32)},
-               {quad("menu    vfr1    ", 0, 12, 32, 6)},
+               {quad("menu    vfr1    ", 26, 0, 5, 80)},              // the game's rules tile past their texture
                {quad("menu    corner  ", 8, 8, 16, 16)},
                {quad("menu    newtex  ", 96, 100, 32, 28)},
-               {quad("menu    hfr1    ", 20, 4, 12, 24)},
+               {quad("menu    hfr1    ", 0, 26, 80, 5)},
                {quad("MENU    CORNER  ", 0, 16, 16, 16)}};    // window type 1 spells its names in capitals
     for (int i = 0; i < 95; ++i) {
         int const w = 8 + i % 8;
@@ -416,6 +419,15 @@ int main() {
         nui::Assets const got = load("C:\\x3\\", a);
         check("3x: refused", !got.have_window && got.log.find("newtex 384x384 not 128x128") != std::string::npos, got.log);
         check("3x: the rest still loads", got.have_moji && got.have_title, got.log);
+    }
+
+    // a real pack's shape: newtex alone at 4x, the other pieces at the game's size, the sheet left alone
+    {
+        Art a = stock;
+        a.newtex = enlarge(a.newtex, 4);
+        nui::Assets const got = load("C:\\newtex4\\", a);
+        same_metrics("newtex alone at 4x", base, got);
+        same_atlas("newtex alone at 4x", base, got);
     }
 
     // an HD texture whose pixels stop short: enough for the game's 128 rows, not for the 256 an HD texture needs.

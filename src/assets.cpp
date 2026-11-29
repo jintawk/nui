@@ -370,17 +370,37 @@ bool blit_texture(std::vector<unsigned char> const& buf, Chunk const& c, int wan
     return true;
 }
 
-// The texel rectangles of a sprite sheet whose texture an HD pack stored s times larger: a pack that
-// scaled the sheet with its texture has rectangles that run past the game's texture size (w x h), and
-// those are put back in the game's texels, which is what the atlas holds. One that left the sheet
-// alone is left alone. `match` picks the quads that use that texture.
+// The texel rectangles of one piece of a sprite sheet whose texture an HD pack stored s times larger.
+// A pack that scaled the sheet with its art has them in its texels, and they are put back in the
+// game's, which is what the atlas holds; one that left the sheet alone is left alone. A piece at the
+// game's own size is never touched, so a pack may enlarge some pieces and not others (a real one
+// enlarged only newtex, 4x, and left the sheet alone).
+//
+// Decided per piece, and only on an axis where the game's own recipe keeps the piece's rectangles
+// inside its texture (du, dv): elsewhere the stock recipe already runs past it (win00's rules tile,
+// an 80 x 5 rectangle on the 32 x 32 hfr1, a 5 x 80 one on vfr1), so "past the texture" there says
+// nothing about scaling. On a deciding axis the piece's largest stock extent E lies in (size / 2,
+// size]: left alone the rectangles end at E <= size, scaled by s >= 2 they end at s E > size. So "a
+// rectangle runs past the game's size on a deciding axis" is exactly "the pack scaled this piece's
+// rectangles", and the verdict is applied to both of its axes. The deciding axes and stock extents
+// (test_build's hd case asserts them for all eight window types and the menu DAT):
+//   win00 newtex   u and v   128 of 128 (sprite 0, the body, is the whole tile)
+//   win00 corner   u and v    31 of 32
+//   win00 hfr1     v only     31 of 32 (u runs to 80: the top and bottom rules tile across)
+//   win00 vfr1     u only     31 of 32 (v runs to 80: the side rules tile down)
+//   fontshp font   u and v   253 and 254 of 256 (its 'menu    ustatsHD' quads are not read by nui)
+// The gauge and the window title font have no sheet here: ui.cpp and kWCells draw them from fixed
+// rectangles in the game's texels, which the boxed-down atlas keeps.
 template <class Match>
-void unscale_sheet(std::vector<std::vector<SpriteQuad>>& sheet, int s, int w, int h, Match match) {
+void unscale_sheet(std::vector<std::vector<SpriteQuad>>& sheet, int s, int w, int h, bool du, bool dv, Match match) {
     if (s <= 1) return;
+#ifdef NUI_FAULT_HD_BOTH_AXES             // self-test: every axis decides (as first written)
+    du = dv = true;
+#endif
     bool past = false;
     for (auto const& sp : sheet)
         for (SpriteQuad const& q : sp)
-            if (match(q) && (q.u + q.w > w || q.vv + q.h > h)) past = true;
+            if (match(q) && ((du && q.u + q.w > w) || (dv && q.vv + q.h > h))) past = true;
     if (!past) return;
     for (auto& sp : sheet)
         for (SpriteQuad& q : sp)
@@ -544,10 +564,11 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
     else if (!slurp(wpath, wb)) why = short_path(ffxi, wpath) + " cannot be read";
     else {
         int got = 0;
-        // each piece's name, the game's size and the scale it was found at (an HD texture pack: 2-8)
-        struct Piece { char const* name16; int w, h, s; };
-        Piece pieces[4] = {{"menu    newtex  ", 128, 128, 1}, {"menu    hfr1    ", 32, 32, 1},
-                           {"menu    vfr1    ", 32, 32, 1}, {"menu    corner  ", 32, 32, 1}};
+        // each piece's name, the game's size, the scale it was found at (an HD texture pack: 2-8) and
+        // the axes on which the game's recipe keeps it inside its texture (unscale_sheet)
+        struct Piece { char const* name16; int w, h, s; bool du, dv; };
+        Piece pieces[4] = {{"menu    newtex  ", 128, 128, 1, true, true}, {"menu    hfr1    ", 32, 32, 1, false, true},
+                           {"menu    vfr1    ", 32, 32, 1, true, false}, {"menu    corner  ", 32, 32, 1, true, true}};
         auto one = [&](Chunk const& c, int k, int ax, int ay) {
             std::string r;
             Piece& p = pieces[k];
@@ -570,7 +591,7 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
             }
         }
         for (Piece const& p : pieces)
-            unscale_sheet(frame, p.s, p.w, p.h, [&](SpriteQuad const& q) { return tex_named(q, p.name16); });
+            unscale_sheet(frame, p.s, p.w, p.h, p.du, p.dv, [&](SpriteQuad const& q) { return tex_named(q, p.name16); });
         have_window = got == 4 && frame_recipe_ok(frame);
         if (!have_window && why.empty())
             why = short_path(ffxi, wpath) + (got == 4 ? ": no win00 recipe" : ": " + std::to_string(got) + " of 4 pieces");
@@ -614,7 +635,8 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
         // the glyph table: only with its texture, or the title would be drawn from empty atlas texels
         if (have_font) {
             auto& sh = fontshp;
-            unscale_sheet(sh, font_scale, 256, 256, [](SpriteQuad const&) { return true; });
+            auto const font = [](SpriteQuad const& q) { return tex_named(q, "font    font    "); };
+            unscale_sheet(sh, font_scale, 256, 256, true, true, font);
             if (sh.size() >= 95) {
                 have_title = true;
                 for (int i = 0; i < 95; ++i) {
