@@ -535,6 +535,11 @@ also runs the client's real keyboard read bytes through the patch, and it checks
 registers and the client's own flags on every call. `sh test/build_key_test.sh --self-test` builds Windows exes
 with a stand-in client and a second module. CI runs the first and builds the second.
 
+One suite needs neither. `sh test/hd_linux/run.sh` builds the DAT reader natively with g++ on
+Linux, against a made-up install held in memory. It checks that an HD texture pack, at 2, 4 and 8
+times the game's size and in every texture format the reader takes, loads to exactly the stock
+atlas, frame recipe and glyphs. CI runs it on every pull request.
+
 ## Licence
 
 BSD 3-Clause. See [LICENSE](LICENSE).

@@ -37,6 +37,9 @@ jobs:
       - name: The keyboard hook's Windows tests build (they run on Windows)
         run: NUI_NORUN=1 sh test/build_key_test.sh
 
+      - name: An HD texture pack loads as the stock art
+        run: sh test/hd_linux/run.sh
+
       - name: Frozen shared-memory layouts
         run: python3 test/frozen_check.py
 
