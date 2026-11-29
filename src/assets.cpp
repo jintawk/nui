@@ -240,8 +240,11 @@ bool tex_info(std::vector<unsigned char> const& buf, Chunk const& c, int rows, T
     t.h = hh;
     // A size from the file bounds every count below: without this a header claiming 0x2000000 rows
     // makes `need` wrap to 0 in 32 bits, the byte check passes and the decode reads off the end.
-    // 4096 is the client's own largest texture (the atlas is 1024 x 512); 8192 lets an HD texture
-    // pack's moji (1024 wide in the game) through at up to 8 times that.
+    // 4096 is the client's own largest texture (the atlas is 1024 x 512). Every HD piece but the moji
+    // fits in that even at 8x (the fonts are 256 wide, so 2048). 8192 admits a moji (1024 wide in the
+    // game) at 8x only when it is short: the stock moji is 1024 x 2048, 2 MiB of DXT3, and at 2x or more
+    // a full one no longer fits in one DAT chunk (8 MiB at most), so no pack can carry one. The cap is a
+    // bound on the arithmetic below, not a promise that a real pack's moji loads.
     if (w <= 0 || hh <= 0 || w > 8192 || hh > 8192) {
         why = "size " + std::to_string(w) + "x" + std::to_string(hh);
         return false;
