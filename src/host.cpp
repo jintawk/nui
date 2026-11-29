@@ -303,6 +303,13 @@ extern "C" unsigned long __cdecl nui_test_decode_ms();     // 1.2.6 (test_render
 #else
 #define NUI_TEST_THROW(site) ((void)0)
 #endif
+// 1.3.1 (review R2): the new Assets of start() and wintype() is owned until it is swapped in
+#ifdef NUI_FAULT_LOAD_LEAKS               // self-test: one that throws while loading is never freed (before 1.3.1)
+struct KeepAssets { void operator()(Assets*) const {} };
+using AssetsPtr = std::unique_ptr<Assets, KeepAssets>;
+#else
+using AssetsPtr = std::unique_ptr<Assets>;
+#endif
 void leave_if_mine(CRITICAL_SECTION& cs) {
     HANDLE const me = reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetCurrentThreadId()));
     while (cs.OwningThread == me && cs.RecursionCount > 0) LeaveCriticalSection(&cs);
@@ -1161,7 +1168,7 @@ int __cdecl l_start(lua_State* L) {
         bool const pixels = !nc_has(atlas_key(g_window_type, install));
         // owned until it is swapped in, so a throw from load (out of memory) frees it on the way to
         // the barrier (1.3.1, review R2: it leaked, with its 2 MiB atlas)
-        std::unique_ptr<Assets> fresh(new Assets());
+        AssetsPtr fresh(new Assets());
         if (!fresh->load(ffxi, g_window_type, 39542, pixels)) {
             std::string const msg = "assets missing: " + fresh->log;
             return failed(msg.c_str());
@@ -1571,9 +1578,13 @@ int __cdecl l_wintype(lua_State* L) {
     // stop(). On every other path the hold is already given back or swapped by then, and this is a no-op.
     struct GiveBack {
         NcRef& ref;
+#ifndef NUI_FAULT_LOAD_LEAKS
         ~GiveBack() { nc_release(ref); }
+#else
+        ~GiveBack() {}                   // self-test: the hold is kept
+#endif
     } give_back {held};
-    std::unique_ptr<Assets> fresh(new Assets());
+    AssetsPtr fresh(new Assets());
     bool const pixels = !hit;
     long long const d0 = qpc();
     // 1.2.10: the window art no longer has to be there (ui.cpp draws a plain frame without it), so
@@ -1767,6 +1778,9 @@ int __cdecl l_status(lua_State* L) {
     }
     set_num(L, "slot", g_slot);
     set_num(L, "native_errors", g_native_errors);     // 1.2.5: calls and frames an exception ended (HOST-1)
+#ifdef NUI_TEST_CLOCK
+    set_num(L, "test_assets_live", assets_live());   // test (test_render "ex"): Assets objects alive
+#endif
     set_num(L, "final_render", g_final_render);       // 1.2.5: stops given back on the render thread (REND-5)
     wlock();
     set_num(L, "pending_releases", double(g_be.pending.size()));   // 1.2.5: private textures waiting for a draw

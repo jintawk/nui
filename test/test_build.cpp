@@ -1159,8 +1159,10 @@ void format_checks(std::string const& install, std::string const& dir) {
 // sheet left alone is the case a decision on every axis gets wrong (NUI_FAULT_HD_BOTH_AXES); the
 // stock extents on the axes that decide are asserted for all eight types and the menu DAT. A real
 // pack's shape: newtex alone at 4x, the rest at the game's size, the sheet left alone (and the same
-// with newtex's rectangles scaled). A texture at 3 times is refused by its size and an HD texture
-// cut short by its bytes. The time of a stock and an 8x load is printed: the render thread's
+// with newtex's rectangles scaled). A texture at 3 times is refused by its size, one scaled more in
+// height than in width by its size, and an HD texture cut short by its bytes. Two shapes the rule
+// cannot classify are named in the log: a whole sheet scaled while only newtex was enlarged, and a
+// sheet scaled by half its textures' scale. The time of a stock and an 8x load is printed: the render thread's
 // fallback (create_atlas_body) runs the same load.
 //
 //   test_build hdinstall <install> <out dir> [scale]
@@ -1209,11 +1211,12 @@ void set_bits(unsigned char* b, int bit, int n, unsigned v) {
     }
 }
 
-// A 0x20 chunk's texture at s times its size into `out`, its top `keep` rows only (0: all of them;
-// the moji is 2048 rows tall and nui reads 32, and a whole one at 2x no longer fits in a chunk). `cut`
-// (> 0): only that many pixel bytes, as a DAT cut short holds them. The texture header is at chunk +
-// 0x21: width +4, height +8, depth +14, fourcc +40, then DXT's 8 skipped bytes or the palette.
-bool enlarge_chunk(Bytes const& c, int s, int keep, std::size_t cut, Bytes& out, std::string& why) {
+// A 0x20 chunk's texture at s times its size into `out` (sy > 0: that many times its height instead),
+// its top `keep` rows only (0: all of them; the moji is 2048 rows tall and nui reads 32, and a whole
+// DXT3 one at 2x no longer fits in a chunk). `cut` (> 0): only that many pixel bytes, as a DAT cut
+// short holds them. The texture header is at chunk + 0x21: width +4, height +8, depth +14, fourcc
+// +40, then DXT's 8 skipped bytes or the palette.
+bool enlarge_chunk(Bytes const& c, int s, int keep, std::size_t cut, Bytes& out, std::string& why, int sy = 0) {
     std::size_t const h = 0x21;
     if (c.size() < h + 52) { why = "texture chunk too short"; return false; }
     std::int32_t w = 0, hh = 0;
@@ -1224,7 +1227,8 @@ bool enlarge_chunk(Bytes const& c, int s, int keep, std::size_t cut, Bytes& out,
     bool const dxt = fourcc >= 0x44585431 && fourcc <= 0x44585435;
     if (w <= 0 || hh <= 0 || w % 4 || hh % 4) { why = "texture size " + std::to_string(w) + "x" + std::to_string(hh); return false; }
     int const rows = keep > 0 && keep < hh ? keep : hh;
-    int const W = w * s, H = rows * s;
+    if (sy <= 0) sy = s;
+    int const W = w * s, H = rows * sy;
     Bytes px;
     std::size_t start = 0;
     if (dxt) {
@@ -1235,11 +1239,11 @@ bool enlarge_chunk(Bytes const& c, int s, int keep, std::size_t cut, Bytes& out,
         px.assign(std::size_t(obw) * std::size_t(obh) * std::size_t(bb), 0);
         for (int by = 0; by < obh; ++by)
             for (int bx = 0; bx < obw; ++bx) {
-                unsigned char const* src = &c[start + (std::size_t(by * 4 / s / 4) * std::size_t(bw) + std::size_t(bx * 4 / s / 4)) * std::size_t(bb)];
+                unsigned char const* src = &c[start + (std::size_t(by * 4 / sy / 4) * std::size_t(bw) + std::size_t(bx * 4 / s / 4)) * std::size_t(bb)];
                 unsigned char* dst = &px[(std::size_t(by) * std::size_t(obw) + std::size_t(bx)) * std::size_t(bb)];
                 std::memcpy(dst, src, std::size_t(bb));
                 for (int i = 0; i < 16; ++i) {
-                    int const x = (bx * 4 + (i & 3)) / s, y = (by * 4 + (i >> 2)) / s, j = (y & 3) * 4 + (x & 3);
+                    int const x = (bx * 4 + (i & 3)) / s, y = (by * 4 + (i >> 2)) / sy, j = (y & 3) * 4 + (x & 3);
                     set_bits(dst, colour + 2 * i, 2, get_bits(src, colour + 2 * j, 2));
                     if (fourcc == 0x44585432 || fourcc == 0x44585433) set_bits(dst, 4 * i, 4, get_bits(src, 4 * j, 4));
                     if (fourcc == 0x44585434 || fourcc == 0x44585435) set_bits(dst, 16 + 3 * i, 3, get_bits(src, 16 + 3 * j, 3));
@@ -1252,7 +1256,7 @@ bool enlarge_chunk(Bytes const& c, int s, int keep, std::size_t cut, Bytes& out,
         px.assign((std::size_t(W) * std::size_t(H) * bits + 7) / 8, 0);
         // the rows are stored bottom to top: stored row r is image row height - 1 - r
         for (int r = 0; r < H; ++r) {
-            int const y = H - 1 - r, sr = hh - 1 - y / s;
+            int const y = H - 1 - r, sr = hh - 1 - y / sy;
             for (int x = 0; x < W; ++x) {
                 std::size_t const p = std::size_t(r) * std::size_t(W) + std::size_t(x);
                 std::size_t const q = std::size_t(sr) * std::size_t(w) + std::size_t(x / s);
@@ -1318,6 +1322,9 @@ struct Opts {
     bool sheets = true;         // scale the sheets with it
     int newtex_s = 0;           // > 0: newtex alone at this scale, the rest as the game's
     bool newtex_sheet = false;  // with newtex_s: newtex's rectangles in win00 scaled with it
+    int newtex_sy = 0;          // with newtex_s: newtex's height at this scale instead
+    int sheet_s = 0;            // > 0: both sheets scaled by this, whatever the textures are
+    bool newtex_tall = false;   // newtex at the game's width and twice its height, the stock art on top
     bool cut = false;           // newtex last in its DAT, its pixels cut short
 };
 
@@ -1338,9 +1345,28 @@ bool hd_dat(Bytes const& dat, bool menu, Opts const& o, Bytes& out, std::string&
                 if (!name_at(c, 17, nm)) continue;
                 bool const newtex = !menu && k == 0;
                 int const s = o.newtex_s ? (newtex ? o.newtex_s : 1) : o.s;
-                if (s > 1 && !enlarge_chunk(c, s, menu && k == 0 ? 64 : 0, 0, n, why)) {
+                if (s > 1 && !enlarge_chunk(c, s, menu && k == 0 ? 64 : 0, 0, n, why, newtex ? o.newtex_sy : 0)) {
                     why = std::string(nm) + ": " + why;
                     return false;
+                }
+                if (newtex && o.newtex_tall) {     // the pixels twice over: the top rows are the stock art in
+                    std::size_t const start = 0x21 + 44 + 8;   // DXT (top first) and uncompressed (bottom first) alike
+                    if (rd32(c, 0x21 + 40) < 0x44585431 || rd32(c, 0x21 + 40) > 0x44585435) { why = "newtex_tall wants DXT"; return false; }
+                    Bytes px(c.begin() + std::ptrdiff_t(start), c.end());
+                    std::int32_t h2 = 0;
+                    std::memcpy(&h2, &c[0x21 + 8], 4);
+                    std::int32_t w2 = 0;
+                    std::memcpy(&w2, &c[0x21 + 4], 4);
+                    std::size_t const need = std::size_t(w2 / 4) * std::size_t(h2 / 4) * (rd32(c, 0x21 + 40) == 0x44585431 ? 8 : 16);
+                    px.resize(need);
+                    n.assign(c.begin(), c.begin() + std::ptrdiff_t(start));
+                    n.insert(n.end(), px.begin(), px.end());
+                    n.insert(n.end(), px.begin(), px.end());
+                    h2 *= 2;
+                    std::memcpy(&n[0x21 + 8], &h2, 4);
+                    n.resize((n.size() + 15) / 16 * 16, 0);
+                    std::uint32_t const info = (rd32(n, 4) & ~(0x7FFFFu << 7)) | (std::uint32_t(n.size() / 16) << 7);
+                    std::memcpy(&n[4], &info, 4);
                 }
                 if (newtex && o.cut) {        // n is the whole enlarged chunk: keep about half its pixels
                     std::size_t const hd_px = n.size() - (0x21 + 52);
@@ -1348,9 +1374,10 @@ bool hd_dat(Bytes const& dat, bool menu, Opts const& o, Bytes& out, std::string&
                     n.clear();
                 }
             }
-        } else if (type == 0x31 && o.sheets && o.s > 1 && !o.newtex_s) {
-            if (!menu && name_at(c, 16, "menu    win00   ")) scale_sheet(n, o.s, {kWinTex[0], kWinTex[1], kWinTex[2], kWinTex[3]});
-            if (menu && name_at(c, 16, "font    fontshp ")) scale_sheet(n, o.s, {"font    font    "});
+        } else if (type == 0x31 && (o.sheet_s > 1 || (o.sheets && o.s > 1 && !o.newtex_s))) {
+            int const ss = o.sheet_s > 1 ? o.sheet_s : o.s;
+            if (!menu && name_at(c, 16, "menu    win00   ")) scale_sheet(n, ss, {kWinTex[0], kWinTex[1], kWinTex[2], kWinTex[3]});
+            if (menu && name_at(c, 16, "font    fontshp ")) scale_sheet(n, ss, {"font    font    "});
         } else if (type == 0x31 && o.newtex_s && o.newtex_sheet && !menu && name_at(c, 16, "menu    win00   ")) {
             scale_sheet(n, o.newtex_s, {kWinTex[0]});
         }
@@ -1562,6 +1589,60 @@ void hd_checks(std::string const& install, std::string const& dir) {
                 fail("hd", "3x newtex not refused by its size, or the rest did not load: " + a.log);
         }
         rm_tree(inst);
+    }
+    // newtex at the game's width and twice its height, the stock art on top: read as before 1.3.1, its top
+    // 128 rows, so every type loads as the stock one (NUI_FAULT_HD_EXACT_1X refuses it)
+    {
+        std::string const inst = dir + "hdtall1\\";
+        std::vector<int> const types = {1, 2, 3, 4, 5, 6, 7, 8};
+        Opts o;
+        o.s = 1;
+        o.newtex_tall = true;
+        if (!write_install(install, inst, o, types, false, why)) fail("hd", "1x taller: " + why);
+        else
+            for (int t : types) {
+                Assets a;
+                a.load(inst, t, 39542, true);
+                same("newtex at the game's width, twice as tall, window type " + std::to_string(t), stock[t], a);
+                ++loads;
+            }
+        rm_tree(inst);
+    }
+    // newtex twice the game's width and four times its height: refused by its size, not read in part
+    {
+        std::string const inst = dir + "hdtall\\";
+        Opts o;
+        o.newtex_s = 2;
+        o.newtex_sy = 4;
+        if (!write_install(install, inst, o, {6}, false, why)) fail("hd", "taller than wide: " + why);
+        else {
+            Assets a;
+            a.load(inst, 6, 39542, true);
+            if (a.have_window || a.log.find("newtex 256x512 not 128x128") == std::string::npos || !a.have_moji || !a.title_ok())
+                fail("hd", "a newtex scaled more in height than in width was not refused by its size: " + a.log);
+        }
+        rm_tree(inst);
+    }
+    // Shapes the rule cannot classify, named in the log (assets.cpp, unscale_sheet): the whole sheet scaled
+    // 4x while only newtex was enlarged; every texture at 4x and the sheets at 2x.
+    {
+        struct Odd { char const* name; char const* dir; int s, newtex_s, sheet_s; char const* note; };
+        static Odd const kOdd[] = {
+            {"whole sheet scaled, only newtex enlarged", "hdodd1", 1, 4, 4, "win00 rectangles: hfr1 scaled, its texture is not;"},
+            {"textures at 4x, sheets at 2x", "hdodd2", 4, 0, 2, "corner not at its texture's scale;"}};
+        for (Odd const& d : kOdd) {
+            std::string const inst = dir + d.dir + "\\";
+            Opts o;
+            o.s = d.s;
+            o.newtex_s = d.newtex_s;
+            o.sheet_s = d.sheet_s;
+            if (!write_install(install, inst, o, {6}, false, why)) { fail("hd", std::string(d.name) + ": " + why); continue; }
+            Assets a;
+            a.load(inst, 6, 39542, true);
+            if (!a.have_window || a.log.find(d.note) == std::string::npos)
+                fail("hd", std::string(d.name) + ": loaded " + std::to_string(int(a.have_window)) + ", no note '" + d.note + "': " + a.log);
+            rm_tree(inst);
+        }
     }
     // A real pack's shape: newtex alone at 4x, hfr1, vfr1 and corner at the game's size. With the sheet left
     // alone (that pack) and with newtex's rectangles scaled with it, every type must load as the stock one.

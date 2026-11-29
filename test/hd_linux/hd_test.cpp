@@ -121,21 +121,22 @@ void copy_texel(Fmt f, unsigned char const* src, int j, unsigned char* dst, int 
 // t at s times its size, each texel repeated s x s: what an HD pack holds if it was made by plain enlargement. A
 // DXT texture is enlarged inside its blocks: each new block takes the colours (and DXT5's alpha pair) of the one
 // block its texels come from, and each texel takes its source texel's indices, so it decodes to the same texels.
-Tex enlarge(Tex const& t, int s) {
+Tex enlarge(Tex const& t, int s, int sy = 0) {     // sy > 0: that many times the height instead
+    if (sy <= 0) sy = s;
     Tex o = t;
     o.w = t.w * s;
-    o.h = t.h * s;
+    o.h = t.h * sy;
     if (is_dxt(t.fmt)) {
         int const bb = block_bytes(t.fmt), bw = t.w / 4, obw = o.w / 4, obh = o.h / 4;
         o.data.assign(std::size_t(obw) * std::size_t(obh) * std::size_t(bb), 0);
         for (int by = 0; by < obh; ++by)
             for (int bx = 0; bx < obw; ++bx) {
-                int const sbx = bx * 4 / s / 4, sby = by * 4 / s / 4;
+                int const sbx = bx * 4 / s / 4, sby = by * 4 / sy / 4;
                 unsigned char const* src = &t.data[(std::size_t(sby) * std::size_t(bw) + std::size_t(sbx)) * std::size_t(bb)];
                 unsigned char* dst = &o.data[(std::size_t(by) * std::size_t(obw) + std::size_t(bx)) * std::size_t(bb)];
                 std::memcpy(dst, src, std::size_t(bb));
                 for (int i = 0; i < 16; ++i) {
-                    int const x = (bx * 4 + (i & 3)) / s, y = (by * 4 + (i >> 2)) / s;
+                    int const x = (bx * 4 + (i & 3)) / s, y = (by * 4 + (i >> 2)) / sy;
                     copy_texel(t.fmt, src, (y & 3) * 4 + (x & 3), dst, i);
                 }
             }
@@ -145,7 +146,7 @@ Tex enlarge(Tex const& t, int s) {
         for (int y = 0; y < o.h; ++y)
             for (int x = 0; x < o.w; ++x)
                 std::memcpy(&o.data[(std::size_t(y) * std::size_t(o.w) + std::size_t(x)) * std::size_t(tb)],
-                            &t.data[(std::size_t(y / s) * std::size_t(t.w) + std::size_t(x / s)) * std::size_t(tb)],
+                            &t.data[(std::size_t(y / sy) * std::size_t(t.w) + std::size_t(x / s)) * std::size_t(tb)],
                             std::size_t(tb));
     }
     return o;
@@ -428,6 +429,26 @@ int main() {
         nui::Assets const got = load("C:\\newtex4\\", a);
         same_metrics("newtex alone at 4x", base, got);
         same_atlas("newtex alone at 4x", base, got);
+    }
+
+    // the game's width and twice its height, the stock art on top: read as before 1.3.1, its top rows
+    {
+        Art a = stock;
+        Tex t = a.newtex;
+        t.h *= 2;
+        t.data.insert(t.data.end(), a.newtex.data.begin(), a.newtex.data.end());
+        a.newtex = t;
+        nui::Assets const got = load("C:\\tall1\\", a);
+        same_metrics("1x, twice as tall", base, got);
+        same_atlas("1x, twice as tall", base, got);
+    }
+
+    // twice the game's width and four times its height: refused by its size, not read in part
+    {
+        Art a = stock;
+        a.newtex = enlarge(a.newtex, 2, 4);
+        nui::Assets const got = load("C:\\tall\\", a);
+        check("taller than wide: refused", !got.have_window && got.log.find("newtex 256x512 not 128x128") != std::string::npos, got.log);
     }
 
     // an HD texture whose pixels stop short: enough for the game's 128 rows, not for the 256 an HD texture needs.

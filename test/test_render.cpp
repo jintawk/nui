@@ -1877,6 +1877,48 @@ void t_ex() {
     check(inked(pic) > 0, "ex", "the picture never arrived after its create callback threw once (%d frames)", frames);
     double const errs = luan("return A.status().native_errors");
     check(errs >= 3, "ex", "status().native_errors %.0f (3 throws)", errs);
+
+    // 4. (1.3.1, review R2) Assets::load throws in wintype() while this module holds another module's atlas
+    // (nc_hold): the new Assets is freed and the hold given back; and in start(): the new Assets is freed
+    Mod b;
+    if (!load(b, "nuitest_b.dll", "B")) return;
+    check(start(b).rfind("true", 0) == 0, "ex", "start b");
+    scene(b, kX[1]);
+    check(lua("return tostring(B.wintype(3))") == "true", "ex", "b: wintype(3)");
+    NcHeader* h = cache_map(1);
+    std::vector<int> t3;
+    for (int i = 0; i < 200 && t3.empty(); ++i) {
+        if (!check(frame_render_thread_within("ex", 5000), "ex", "a frame for b's type 3 atlas did not return")) return;
+        t3 = entries(h, NC_ATLAS, 3);
+    }
+    if (check(t3.size() == 1, "ex", "b's type 3 atlas: %d entries", int(t3.size()))) {
+        LONG const before = nc_detail::entries(h)[t3[0]].holders;
+        double const live0 = luan("return A.status().test_assets_live");
+        InterlockedExchange(&g_throw_site, 5);
+        std::string const r4 = lua("local ok, why = A.wintype(3) return tostring(ok) .. ' ' .. tostring(why)");
+        check(g_throw_site == 0, "ex", "site 5 (Assets::load in wintype) never reached");
+        check(r4 == "nil out of memory", "ex", "a throwing wintype() returned '%s'", r4.c_str());
+        double const live1 = luan("return A.status().test_assets_live");
+        check(live1 == live0, "ex", "wintype(): %.0f Assets alive after the throw, %.0f before (one leaked)", live1, live0);
+        LONG const after = nc_detail::entries(h)[t3[0]].holders;
+        check(after == before && (after & bit(a)) == 0, "ex", "wintype(): the type 3 atlas holders %08lx after the throw, %08lx before "
+              "(the hold was kept)", (unsigned long)after, (unsigned long)before);
+        check(lua("return tostring(A.wintype(3))") == "true", "ex", "wintype(3) after the throw");
+    }
+    Mod c;
+    if (load(c, "nuitest_c.dll", "C")) {
+        double const live0 = luan("return C.status().test_assets_live");
+        InterlockedExchange(&g_throw_site, 5);
+        std::string const r5 = start(c);
+        check(g_throw_site == 0, "ex", "site 5 (Assets::load in start) never reached");
+        check(r5 == "nil out of memory", "ex", "a throwing start() returned '%s'", r5.c_str());
+        double const live1 = luan("return C.status().test_assets_live");
+        check(live1 == live0, "ex", "start(): %.0f Assets alive after the throw, %.0f before (one leaked)", live1, live0);
+        stop(c);
+        free_lib(c);
+    }
+    stop(b);
+    free_lib(b);
     stop(a);
     free_lib(a);
 }

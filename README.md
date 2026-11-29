@@ -496,6 +496,19 @@ the game's memory unless the expected bytes are at the expected place.
 The art works the same way. If a DAT chunk is not what the library expects, that piece is not
 drawn and the rest continues.
 
+### HD texture packs
+
+Some players replace the client's UI art with copies two, four or eight times its size. nui works
+with such a pack: each enlarged texture is boxed down to the game's size as it is read, so the
+windows keep their frame, gauge and titles. They are drawn at the game's size, not in more detail.
+A pack may enlarge some pieces and not others, and may scale the sprite sheet that cuts them up or
+leave it alone. nui tells which, piece by piece, from the directions in which the game's own sheet
+stays inside each texture. A texture at any other scale, or scaled more one way than the other, is
+refused by name. Two sheet shapes cannot be told apart from a correct one in every case: a sheet
+scaled by another factor than its textures, and a whole sheet scaled while only some of its
+textures were enlarged. Those draw parts of the frame from the wrong texels, and the load line in
+`status()` names the piece when it can tell.
+
 ## Building and testing
 
 The library is about 4,400 lines of C++17 plus `stb_image.h`, and builds with MinGW-w64 i686. There

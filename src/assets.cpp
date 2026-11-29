@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 namespace nui {
 namespace {
@@ -242,9 +243,9 @@ bool tex_info(std::vector<unsigned char> const& buf, Chunk const& c, int rows, T
     // makes `need` wrap to 0 in 32 bits, the byte check passes and the decode reads off the end.
     // 4096 is the client's own largest texture (the atlas is 1024 x 512). Every HD piece but the moji
     // fits in that even at 8x (the fonts are 256 wide, so 2048). 8192 admits a moji (1024 wide in the
-    // game) at 8x only when it is short: the stock moji is 1024 x 2048, 2 MiB of DXT3, and at 2x or more
-    // a full one no longer fits in one DAT chunk (8 MiB at most), so no pack can carry one. The cap is a
-    // bound on the arithmetic below, not a promise that a real pack's moji loads.
+    // game) up to 8x wide. The stock moji is 1024 x 2048: a full one at 2x fits in one DAT chunk (8 MiB
+    // at most) only at 4 bits a texel (DXT1, or 4-bit paletted), and at 4x or more it fits in none. The
+    // cap is a bound on the arithmetic below, not a promise that a real pack's moji loads.
     if (w <= 0 || hh <= 0 || w > 8192 || hh > 8192) {
         why = "size " + std::to_string(w) + "x" + std::to_string(hh);
         return false;
@@ -272,13 +273,22 @@ bool tex_info(std::vector<unsigned char> const& buf, Chunk const& c, int rows, T
 
 // How many times larger than the game's own texture this one is: 1, or 2, 4 or 8 for an HD texture
 // pack (2026-11-24: a pack's window art arrived as 'newtex 512x512 not 128x128', its gauge as
-// 128x128, and the addon drew a plain frame and a flat bar in their place). 0: neither.
-int tex_scale(TexInfo const& t, int want_w, int rows) {
+// 128x128, and the addon drew a plain frame and a flat bar in their place). 0: neither. At s > 1, a
+// piece the game stores exactly `rows` tall (`exact`: every piece but the moji, which is 2048 rows of
+// which 32 are read) must be exactly s times that too: a texture scaled more one way than the other
+// would be read in part, the top of its art stretched over the whole piece, so it is refused instead.
+// At the game's width a taller texture is read as before 1.3.1, its top `rows` rows.
+int tex_scale(TexInfo const& t, int want_w, int rows, bool exact) {
 #ifdef NUI_FAULT_HD_NO_SCALE              // self-test: the game's own size only (before 1.3.1)
+    (void)exact;
     return t.w == want_w && t.h >= rows ? 1 : 0;
 #endif
     for (int s = 1; s <= 8; s *= 2)
-        if (t.w == want_w * s && t.h >= rows * s) return s;
+#ifdef NUI_FAULT_HD_EXACT_1X              // self-test: the exact height at the game's size too
+        if (t.w == want_w * s && (exact ? t.h == rows * s : t.h >= rows * s)) return s;
+#else
+        if (t.w == want_w * s && (exact && s > 1 ? t.h == rows * s : t.h >= rows * s)) return s;
+#endif
     return 0;
 }
 
@@ -338,14 +348,15 @@ void decode(std::vector<unsigned char> const& buf, TexInfo const& t, int rows, u
 // times the game's size it was stored at (an HD texture pack: boxed down to the game's size here, so
 // every texel coordinate below and in ui.cpp stays the game's own)
 bool blit_texture(std::vector<unsigned char> const& buf, Chunk const& c, int want_w, int rows,
-                  std::vector<uint32_t>& atlas, int ax, int ay, std::string* why = nullptr, int* scale = nullptr) {
+                  std::vector<uint32_t>& atlas, int ax, int ay, std::string* why = nullptr, int* scale = nullptr,
+                  bool exact = true) {
     std::string reason;
     TexInfo t;
     if (!tex_info(buf, c, rows, t, reason)) {
         if (why) *why = reason;
         return false;
     }
-    int const s = tex_scale(t, want_w, rows);
+    int const s = tex_scale(t, want_w, rows, exact);
     if (s == 0) {
         if (why)
             *why = std::to_string(t.w) + "x" + std::to_string(t.h) + " not " + std::to_string(want_w) + "x" +
@@ -391,25 +402,44 @@ bool blit_texture(std::vector<unsigned char> const& buf, Chunk const& c, int wan
 //   fontshp font   u and v   253 and 254 of 256 (its 'menu    ustatsHD' quads are not read by nui)
 // The gauge and the window title font have no sheet here: ui.cpp and kWCells draw them from fixed
 // rectangles in the game's texels, which the boxed-down atlas keeps.
+//
+// What the rule cannot classify, and what it does then: (a) a sheet scaled by another factor than its
+// texture (texture 4x, rectangles 2x) is called scaled and divided by the texture's s; (b) a whole
+// sheet scaled while only some textures were enlarged leaves the pieces at 1x with scaled rectangles;
+// (c) a sheet scaled by a fraction. Each draws wrong texels from the atlas, never more: the rectangles
+// only become texture coordinates for the GPU (ui.cpp), nothing indexes CPU memory with them. Two of
+// them show and are named in the log without guessing: a piece at 1x whose rectangles run past its
+// texture on a deciding axis is (b), and a piece called scaled whose rectangles are not all multiples
+// of s is (a) or (c). Neither can fire on the stock recipe (no deciding axis runs past, and nothing is
+// called scaled at 1x) or on a pack that scaled its sheet by s (every value is a multiple of s). A
+// fraction that leaves every rectangle inside its texture, or (a) on newtex, whose rectangles start at
+// 0 and span the tile, cannot be told apart and is drawn as the rule reads it.
+// Returns nullptr, or that note for the log.
 template <class Match>
-void unscale_sheet(std::vector<std::vector<SpriteQuad>>& sheet, int s, int w, int h, bool du, bool dv, Match match) {
-    if (s <= 1) return;
-#ifdef NUI_FAULT_HD_BOTH_AXES             // self-test: every axis decides (as first written)
-    du = dv = true;
-#endif
+char const* unscale_sheet(std::vector<std::vector<SpriteQuad>>& sheet, int s, int w, int h, bool du, bool dv, Match match) {
     bool past = false;
     for (auto const& sp : sheet)
         for (SpriteQuad const& q : sp)
             if (match(q) && ((du && q.u + q.w > w) || (dv && q.vv + q.h > h))) past = true;
-    if (!past) return;
+    if (s <= 1) return past ? "scaled, its texture is not" : nullptr;
+#ifdef NUI_FAULT_HD_BOTH_AXES             // self-test: every axis decides (as first written)
+    past = false;
+    for (auto const& sp : sheet)
+        for (SpriteQuad const& q : sp)
+            if (match(q) && (q.u + q.w > w || q.vv + q.h > h)) past = true;
+#endif
+    if (!past) return nullptr;
+    bool whole = true;
     for (auto& sp : sheet)
         for (SpriteQuad& q : sp)
             if (match(q)) {
+                if (q.u % s || q.vv % s || q.w % s || q.h % s) whole = false;
                 q.u = uint16_t(q.u / s);
                 q.vv = uint16_t(q.vv / s);
                 q.w = uint16_t(q.w / s);
                 q.h = uint16_t(q.h / s);
             }
+    return whole ? nullptr : "not at its texture's scale";
 }
 
 // the 8 byte name after a DAT name's 8 byte section, without its trailing spaces
@@ -512,7 +542,28 @@ bool frame_recipe_ok(std::vector<std::vector<SpriteQuad>> const& frame) {
 
 long assets_dll_reads() { return g_dll_reads; }
 
+#ifdef NUI_TEST_CLOCK                     // test (test_render "ex"): count the objects, and throw from load
+namespace {
+volatile LONG g_assets_live = 0;
+}  // namespace
+extern "C" int __cdecl nui_test_throw(int site);
+Assets::Assets() { InterlockedIncrement(&g_assets_live); }
+Assets::Assets(Assets const& o) : atlas(o.atlas), widths_from_game(o.widths_from_game), have_wtitle(o.have_wtitle),
+    have_title(o.have_title), have_gauge(o.have_gauge), have_window(o.have_window), have_moji(o.have_moji),
+    frame(o.frame), log(o.log) {
+    std::memcpy(widths, o.widths, sizeof widths);
+    std::memcpy(title, o.title, sizeof title);
+    std::memcpy(wtitle, o.wtitle, sizeof wtitle);
+    InterlockedIncrement(&g_assets_live);
+}
+Assets::~Assets() { InterlockedDecrement(&g_assets_live); }
+long assets_live() { return g_assets_live; }
+#endif
+
 bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, bool want_pixels) {
+#ifdef NUI_TEST_CLOCK
+    if (nui_test_throw(5)) throw std::bad_alloc();
+#endif
     atlas.clear();
     if (want_pixels) {
         atlas.assign(size_t(kAtlasW) * kAtlasH, 0);
@@ -558,7 +609,7 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
     // nothing arrives with the file and the reason in it instead of only "missing" (issue 10).
     unsigned const wfid = unsigned(13 + window_type);
     std::string const wpath = dat_path(ffxi, wfid);
-    std::string why;
+    std::string why, wnotes;
     std::vector<unsigned char> wb;
     if (wpath.empty()) why = "no DAT holds file " + std::to_string(wfid);
     else if (!slurp(wpath, wb)) why = short_path(ffxi, wpath) + " cannot be read";
@@ -566,13 +617,13 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
         int got = 0;
         // each piece's name, the game's size, the scale it was found at (an HD texture pack: 2-8) and
         // the axes on which the game's recipe keeps it inside its texture (unscale_sheet)
-        struct Piece { char const* name16; int w, h, s; bool du, dv; };
+        struct Piece { char const* name16; int w, h, s; bool du, dv, ok = false; };
         Piece pieces[4] = {{"menu    newtex  ", 128, 128, 1, true, true}, {"menu    hfr1    ", 32, 32, 1, false, true},
                            {"menu    vfr1    ", 32, 32, 1, true, false}, {"menu    corner  ", 32, 32, 1, true, true}};
         auto one = [&](Chunk const& c, int k, int ax, int ay) {
             std::string r;
             Piece& p = pieces[k];
-            if (blit_texture(wb, c, p.w, p.h, atlas, ax, ay, &r, &p.s)) ++got;
+            if (blit_texture(wb, c, p.w, p.h, atlas, ax, ay, &r, &p.s)) ++got, p.ok = true;
             else if (why.empty()) why = short_path(ffxi, wpath) + ": " + trimmed(p.name16 + 8) + " " + r;
         };
         for (auto const& c : walk(wb)) {
@@ -591,13 +642,16 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
             }
         }
         for (Piece const& p : pieces)
-            unscale_sheet(frame, p.s, p.w, p.h, p.du, p.dv, [&](SpriteQuad const& q) { return tex_named(q, p.name16); });
+            if (char const* note = unscale_sheet(frame, p.s, p.w, p.h, p.du, p.dv,
+                                                 [&](SpriteQuad const& q) { return tex_named(q, p.name16); }))
+                if (p.ok) wnotes += " " + trimmed(p.name16 + 8) + " " + note + ";";
         have_window = got == 4 && frame_recipe_ok(frame);
         if (!have_window && why.empty())
             why = short_path(ffxi, wpath) + (got == 4 ? ": no win00 recipe" : ": " + std::to_string(got) + " of 4 pieces");
     }
     log += have_window ? "window type " + std::to_string(window_type) + " + win00 recipe; "
                        : "window art missing (" + why + "); ";
+    if (!wnotes.empty()) log += "win00 rectangles:" + wnotes + " ";
 
     // menu DAT: fonts and gauge
     std::string const mpath = dat_path(ffxi, menu_fid);
@@ -617,7 +671,7 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
         for (auto const& c : walk(mb)) {
             size_t const nm = c.off + 17;
             if (c.type == 0x20 && !have_moji && name_is(mb, nm, "font    moji    "))
-                have_moji = blit_texture(mb, c, 1024, 32, atlas, kMojiX, kMojiY, &mwhy);
+                have_moji = blit_texture(mb, c, 1024, 32, atlas, kMojiX, kMojiY, &mwhy, nullptr, false);
             else if (c.type == 0x20 && !have_gauge && name_is(mb, nm, "menu    gauge   "))
                 have_gauge = blit_texture(mb, c, 64, 64, atlas, kGaugeX, kGaugeY, &gwhy);
             else if (c.type == 0x20 && !have_font && name_is(mb, nm, "font    font    ")) {
@@ -636,7 +690,8 @@ bool Assets::load(std::string const& ffxi, int window_type, unsigned menu_fid, b
         if (have_font) {
             auto& sh = fontshp;
             auto const font = [](SpriteQuad const& q) { return tex_named(q, "font    font    "); };
-            unscale_sheet(sh, font_scale, 256, 256, true, true, font);
+            if (char const* note = unscale_sheet(sh, font_scale, 256, 256, true, true, font))
+                log += std::string("fontshp rectangles: font ") + note + "; ";
             if (sh.size() >= 95) {
                 have_title = true;
                 for (int i = 0; i < 95; ++i) {
