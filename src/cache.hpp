@@ -27,9 +27,9 @@ extern "C" unsigned long __cdecl nui_test_now();
 
 namespace nui {
 
-// atlas 2 (1.2.3): + 'menu    menu2fon'. atlas 3: an HD texture pack's art, boxed down to the game's
-// size. 1.2.10 cannot read it, so under atlas 2 a module on each version would share one entry, and the
-// first to create it would decide whether the other drew any window art.
+// atlas 2 (1.2.3): + 'menu    menu2fon'. atlas 3 (1.3.1): an HD texture pack's art, boxed down to the
+// game's size. 1.2.10 cannot read it, so under atlas 2 a module on each version would share one entry,
+// and the first to create it would decide whether the other drew any window art.
 constexpr std::uint32_t kFmtAtlas = 3, kFmtIcon = 1, kFmtPicture = 1;
 
 inline NcKey atlas_key(int window_type, std::uint64_t install) {
