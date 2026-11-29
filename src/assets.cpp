@@ -274,6 +274,9 @@ bool tex_info(std::vector<unsigned char> const& buf, Chunk const& c, int rows, T
 // pack (2026-11-24: a pack's window art arrived as 'newtex 512x512 not 128x128', its gauge as
 // 128x128, and the addon drew a plain frame and a flat bar in their place). 0: neither.
 int tex_scale(TexInfo const& t, int want_w, int rows) {
+#ifdef NUI_FAULT_HD_NO_SCALE              // self-test: the game's own size only (before 1.3.1)
+    return t.w == want_w && t.h >= rows ? 1 : 0;
+#endif
     for (int s = 1; s <= 8; s *= 2)
         if (t.w == want_w * s && t.h >= rows * s) return s;
     return 0;

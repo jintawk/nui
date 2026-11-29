@@ -7,6 +7,8 @@
 //   test_build.exe     check <install> <fixtures> <ref.bin>   library under test: compares every record,
 //                                                             then the checks only the new code has
 //   test_build*.exe    bench <install> <fixtures>             us per layer (median), batches
+//   test_build.exe     hdinstall <install> <out> [scale]      an HD texture pack's copy of the install
+//                                                             (1.3.1, see hd_checks), for test_render
 //
 // Records (both builds make them in the same order from the same inputs):
 //   parse    every real layer text (fixtures/layers: five captured HUD states) and 4,000 fuzzed
@@ -23,7 +25,7 @@
 //   num      the integer fast path against float(atof) for every integer -9,999,999..9,999,999, "-0",
 //            leading zeros; the colour fast path against strtoul on 2,000,000 random 8-digit colours
 //   1.2.6    the code review's fixes in pure functions, before the records (review_checks): decode sig
-//            pic read clamp title recipe assets handles
+//            pic read clamp title recipe assets handles; 1.2.10 fmt; 1.3.1 hd (an HD texture pack)
 // A failure prints "FAIL [tag] ..." (tags: parse quad draw merge num and the 1.2.6 ones) and the exit code is 1.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -38,6 +40,7 @@
 #include "png_write.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1143,6 +1146,415 @@ void format_checks(std::string const& install, std::string const& dir) {
         fail("fmt", "an install under a non-ANSI folder decoded differently");
 }
 
+// ---- 1.3.1: an HD texture pack's art (nui pull request 1) ---------------------------------------
+// A pack stores the UI art at 2, 4 or 8 times the game's size; before 1.3.1 such a texture was refused
+// ('newtex 512x512 not 128x128') and the window drew a plain frame, a flat bar and no titles. Here this
+// install's own art is enlarged into a copy of the install: a DXT texture inside its blocks (each new
+// block takes the colours of the one block its texels come from and each texel its source texel's
+// indices, so it decodes to the game's texels exactly), an uncompressed one texel by texel. The two
+// sprite sheets are scaled with their art or left alone. Each copy must load to exactly what this
+// install loads to: the atlas texel for texel, the frame recipe in the game's texels, the glyphs, the
+// widths and the log, decoded and measured only, in window type 6 at every scale and in all eight at
+// 8x. A texture at 3 times is refused by its size, an HD texture cut short by its bytes. The time of a
+// stock and an 8x load is printed: the render thread's fallback (create_atlas_body) runs the same load.
+//
+//   test_build hdinstall <install> <out dir> [scale]
+// writes the copy at that scale (default 8) with the five item DATs test_render's icons come from, so
+// build_render_test.sh can be pointed at it (NUI_FFXI_DIR): its frames and goldens must equal the
+// stock run's.
+namespace hd_fix {
+
+using Bytes = std::vector<unsigned char>;
+
+std::uint32_t rd32(Bytes const& b, std::size_t at) {
+    std::uint32_t v;
+    std::memcpy(&v, &b[at], 4);
+    return v;
+}
+
+// every chunk of a DAT, as bytes; whatever follows the last whole chunk is kept as `tail`
+std::vector<Bytes> chunks_of(Bytes const& dat, Bytes& tail) {
+    std::vector<Bytes> out;
+    std::size_t off = 0;
+    while (off + 16 <= dat.size()) {
+        std::size_t const len = ((rd32(dat, off + 4) >> 7) & 0x7FFFF) * 16;
+        if (len < 16 || off + len > dat.size()) break;
+        out.emplace_back(dat.begin() + std::ptrdiff_t(off), dat.begin() + std::ptrdiff_t(off + len));
+        off += len;
+    }
+    tail.assign(dat.begin() + std::ptrdiff_t(off), dat.end());
+    return out;
+}
+
+bool name_at(Bytes const& c, std::size_t at, char const* name16) {
+    return at + 16 <= c.size() && std::memcmp(&c[at], name16, 16) == 0;
+}
+
+// the 2-bit colour index (and the alpha, by format) of texel j (0-15) of a DXT block, read and written
+unsigned get_bits(unsigned char const* b, int bit, int n) {
+    unsigned v = 0;
+    for (int i = 0; i < n; ++i) v |= unsigned((b[(bit + i) / 8] >> ((bit + i) % 8)) & 1) << i;
+    return v;
+}
+void set_bits(unsigned char* b, int bit, int n, unsigned v) {
+    for (int i = 0; i < n; ++i) {
+        unsigned char const m = static_cast<unsigned char>(1u << ((bit + i) % 8));
+        if ((v >> i) & 1u) b[(bit + i) / 8] = static_cast<unsigned char>(b[(bit + i) / 8] | m);
+        else b[(bit + i) / 8] = static_cast<unsigned char>(b[(bit + i) / 8] & ~m);
+    }
+}
+
+// A 0x20 chunk's texture at s times its size into `out`, its top `keep` rows only (0: all of them;
+// the moji is 2048 rows tall and nui reads 32, and a whole one at 2x no longer fits in a chunk). `cut`
+// (> 0): only that many pixel bytes, as a DAT cut short holds them. The texture header is at chunk +
+// 0x21: width +4, height +8, depth +14, fourcc +40, then DXT's 8 skipped bytes or the palette.
+bool enlarge_chunk(Bytes const& c, int s, int keep, std::size_t cut, Bytes& out, std::string& why) {
+    std::size_t const h = 0x21;
+    if (c.size() < h + 52) { why = "texture chunk too short"; return false; }
+    std::int32_t w = 0, hh = 0;
+    std::memcpy(&w, &c[h + 4], 4);
+    std::memcpy(&hh, &c[h + 8], 4);
+    unsigned const bits = c[h + 14] | (c[h + 15] << 8);
+    std::uint32_t const fourcc = rd32(c, h + 40);
+    bool const dxt = fourcc >= 0x44585431 && fourcc <= 0x44585435;
+    if (w <= 0 || hh <= 0 || w % 4 || hh % 4) { why = "texture size " + std::to_string(w) + "x" + std::to_string(hh); return false; }
+    int const rows = keep > 0 && keep < hh ? keep : hh;
+    int const W = w * s, H = rows * s;
+    Bytes px;
+    std::size_t start = 0;
+    if (dxt) {
+        int const bb = fourcc == 0x44585431 ? 8 : 16, bw = w / 4, obw = W / 4, obh = H / 4;
+        int const colour = fourcc == 0x44585431 ? 32 : 96;      // the colour block's index bits
+        start = h + 44 + 8;
+        if (start + std::size_t(bw) * std::size_t(rows / 4) * std::size_t(bb) > c.size()) { why = "DXT pixels past the chunk"; return false; }
+        px.assign(std::size_t(obw) * std::size_t(obh) * std::size_t(bb), 0);
+        for (int by = 0; by < obh; ++by)
+            for (int bx = 0; bx < obw; ++bx) {
+                unsigned char const* src = &c[start + (std::size_t(by * 4 / s / 4) * std::size_t(bw) + std::size_t(bx * 4 / s / 4)) * std::size_t(bb)];
+                unsigned char* dst = &px[(std::size_t(by) * std::size_t(obw) + std::size_t(bx)) * std::size_t(bb)];
+                std::memcpy(dst, src, std::size_t(bb));
+                for (int i = 0; i < 16; ++i) {
+                    int const x = (bx * 4 + (i & 3)) / s, y = (by * 4 + (i >> 2)) / s, j = (y & 3) * 4 + (x & 3);
+                    set_bits(dst, colour + 2 * i, 2, get_bits(src, colour + 2 * j, 2));
+                    if (fourcc == 0x44585432 || fourcc == 0x44585433) set_bits(dst, 4 * i, 4, get_bits(src, 4 * j, 4));
+                    if (fourcc == 0x44585434 || fourcc == 0x44585435) set_bits(dst, 16 + 3 * i, 3, get_bits(src, 16 + 3 * j, 3));
+                }
+            }
+    } else if (bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32) {
+        start = h + 44 + (bits == 4 ? 64 : bits == 8 ? 1024 : 0);
+        if (start + std::size_t(w) * std::size_t(hh) * bits / 8 > c.size()) { why = "pixels past the chunk"; return false; }
+        unsigned char const* sp = &c[start];
+        px.assign((std::size_t(W) * std::size_t(H) * bits + 7) / 8, 0);
+        // the rows are stored bottom to top: stored row r is image row height - 1 - r
+        for (int r = 0; r < H; ++r) {
+            int const y = H - 1 - r, sr = hh - 1 - y / s;
+            for (int x = 0; x < W; ++x) {
+                std::size_t const p = std::size_t(r) * std::size_t(W) + std::size_t(x);
+                std::size_t const q = std::size_t(sr) * std::size_t(w) + std::size_t(x / s);
+                if (bits == 4) {
+                    unsigned const v = (sp[q / 2] >> ((q & 1) ? 0 : 4)) & 0xF;
+                    px[p / 2] = static_cast<unsigned char>(px[p / 2] | (v << ((p & 1) ? 0 : 4)));
+                } else {
+                    std::size_t const n = bits / 8;
+                    std::memcpy(&px[p * n], &sp[q * n], n);
+                }
+            }
+        }
+    } else {
+        why = "texture format " + std::to_string(fourcc) + " depth " + std::to_string(bits);
+        return false;
+    }
+    if (cut && cut < px.size()) px.resize(cut);
+    out.assign(c.begin(), c.begin() + std::ptrdiff_t(start));
+    std::memcpy(&out[h + 4], &W, 4);
+    std::memcpy(&out[h + 8], &H, 4);
+    out.insert(out.end(), px.begin(), px.end());
+    out.resize((out.size() + 15) / 16 * 16, 0);
+    std::uint32_t const len = std::uint32_t(out.size() / 16);
+    if (len > 0x7FFFF) { why = "an enlarged texture does not fit in a chunk"; return false; }
+    std::uint32_t const info = (rd32(out, 4) & ~(0x7FFFFu << 7)) | (len << 7);
+    std::memcpy(&out[4], &info, 4);
+    return true;
+}
+
+bool tex_is(unsigned char const* t16, char const* name16) {
+    for (int i = 0; i < 16; ++i)
+        if (std::tolower(t16[i]) != name16[i]) return false;
+    return true;
+}
+
+// a 0x31 sheet as a pack that scaled it with its art stores it: the texel rectangles of the quads drawn
+// from `texs` s times larger (the layout parse_sheet reads: name, texture names, sprites of 61-byte quads)
+void scale_sheet(Bytes& c, int s, std::vector<char const*> const& texs) {
+    std::size_t p = 32;
+    if (p >= c.size()) return;
+    p += 1 + 16 * std::size_t(c[p]);
+    if (p + 2 > c.size()) return;
+    unsigned const n = c[p] | (c[p + 1] << 8);
+    p += 2;
+    for (unsigned i = 0; i < n && p < c.size(); ++i) {
+        unsigned const nq = c[p++];
+        for (unsigned k = 0; k < nq && p + 61 <= c.size(); ++k, p += 61) {
+            bool hit = false;
+            for (char const* t : texs) hit = hit || tex_is(&c[p + 45], t);
+            if (!hit) continue;
+            for (std::size_t f : {std::size_t(16), std::size_t(18), std::size_t(20), std::size_t(22)}) {
+                std::uint16_t v;
+                std::memcpy(&v, &c[p + f], 2);
+                v = std::uint16_t(v * s);
+                std::memcpy(&c[p + f], &v, 2);
+            }
+        }
+    }
+}
+
+struct Opts {
+    int s = 8;                  // every piece's scale
+    bool sheets = true;         // scale the sheets with it
+    int newtex_s = 0;           // > 0: newtex alone at this scale, the rest as the game's
+    bool cut = false;           // newtex last in its DAT, its pixels cut short
+};
+
+char const* const kWinTex[] = {"menu    newtex  ", "menu    hfr1    ", "menu    vfr1    ", "menu    corner  "};
+char const* const kMenuTex[] = {"font    moji    ", "menu    gauge   ", "font    font    ", "menu    menu2fon"};
+
+// a window type's DAT (menu false) or the menu DAT with its UI art enlarged per `o`
+bool hd_dat(Bytes const& dat, bool menu, Opts const& o, Bytes& out, std::string& why) {
+    Bytes tail, last;
+    std::vector<Bytes> const cs = chunks_of(dat, tail);
+    out.clear();
+    for (Bytes const& c : cs) {
+        unsigned const type = rd32(c, 4) & 0x7F;
+        Bytes n = c;
+        if (type == 0x20) {
+            for (int k = 0; k < 4; ++k) {
+                char const* const nm = menu ? kMenuTex[k] : kWinTex[k];
+                if (!name_at(c, 17, nm)) continue;
+                bool const newtex = !menu && k == 0;
+                int const s = o.newtex_s ? (newtex ? o.newtex_s : 1) : o.s;
+                if (s > 1 && !enlarge_chunk(c, s, menu && k == 0 ? 64 : 0, 0, n, why)) {
+                    why = std::string(nm) + ": " + why;
+                    return false;
+                }
+                if (newtex && o.cut) {        // n is the whole enlarged chunk: keep about half its pixels
+                    std::size_t const hd_px = n.size() - (0x21 + 52);
+                    if (!enlarge_chunk(c, s, 0, hd_px / 2 + 1024, last, why)) return false;
+                    n.clear();
+                }
+            }
+        } else if (type == 0x31 && o.sheets && o.s > 1 && !o.newtex_s) {
+            if (!menu && name_at(c, 16, "menu    win00   ")) scale_sheet(n, o.s, {kWinTex[0], kWinTex[1], kWinTex[2], kWinTex[3]});
+            if (menu && name_at(c, 16, "font    fontshp ")) scale_sheet(n, o.s, {"font    font    "});
+        }
+        out.insert(out.end(), n.begin(), n.end());
+    }
+    out.insert(out.end(), tail.begin(), tail.end());
+    out.insert(out.end(), last.begin(), last.end());      // the cut-short newtex ends the file
+    return true;
+}
+
+bool mkdirs(std::string const& path) {                    // every folder of a path ending in a backslash
+    for (std::size_t i = path.find('\\', 3); i != std::string::npos; i = path.find('\\', i + 1))
+        if (!fmt_fix::wmkdir(path.substr(0, i))) return false;
+    return true;
+}
+
+std::string rel(std::string const& install, std::string const& path) { return path.substr(install.size()); }
+
+// A copy of `src` under `dst` (both end with a backslash): VTABLE, FTABLE and FFXiMain.dll as they are
+// (the DLL is read for the widths, never loaded), the DATs of window types `types` and the menu DAT
+// with their art enlarged per `o`, and with `icons` the item DATs test_render's icons come from.
+bool write_install(std::string const& src, std::string const& dst, Opts const& o, std::vector<int> const& types, bool icons,
+                   std::string& why) {
+    if (!mkdirs(dst)) { why = "cannot make " + dst; return false; }
+    auto copy = [&](std::string const& r) {
+        if (!mkdirs(dst + r.substr(0, r.rfind('\\') + 1))) return false;
+        std::wstring const to = to_wide(dst + r);
+        if (!CopyFileW(to_wide(src + r).c_str(), to.c_str(), FALSE)) return false;
+        SetFileAttributesW(to.c_str(), FILE_ATTRIBUTE_NORMAL);
+        return true;
+    };
+    for (char const* f : {"VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"})
+        if (!copy(f)) { why = std::string("cannot copy ") + f; return false; }
+    if (icons)
+        for (char const* f : {"ROM\\118\\106.DAT", "ROM\\118\\107.DAT", "ROM\\118\\108.DAT", "ROM\\118\\109.DAT", "ROM\\286\\73.DAT"})
+            if (!copy(f)) { why = std::string("cannot copy ") + f; return false; }
+    std::vector<std::pair<unsigned, bool>> dats;
+    for (int t : types) dats.emplace_back(unsigned(13 + t), false);
+    dats.emplace_back(39542u, true);
+    for (auto const& d : dats) {
+        std::string const path = dat_of(src, d.first);
+        Bytes const in = file_bytes(path);
+        if (path.empty() || in.empty()) { why = "cannot read file " + std::to_string(d.first); return false; }
+        Bytes out;
+        if (!hd_dat(in, d.second, o, out, why)) return false;
+        std::string const r = rel(src, path);
+        if (!mkdirs(dst + r.substr(0, r.rfind('\\') + 1)) || !fmt_fix::wwrite(dst + r, out)) { why = "cannot write " + r; return false; }
+    }
+    return true;
+}
+
+// removes a folder this test made (only under its own temp folder)
+void rm_tree(std::string const& dir) {
+    if (dir.find("nui_build_check_") == std::string::npos) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE const f = FindFirstFileW(to_wide(dir + "*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring const n = fd.cFileName;
+            if (n == L"." || n == L"..") continue;
+            std::string const p = dir + std::string(n.begin(), n.end());   // the names here are ASCII
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) rm_tree(p + "\\");
+            else DeleteFileW(to_wide(p).c_str());
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    RemoveDirectoryW(to_wide(dir).c_str());
+}
+
+bool same_quad(SpriteQuad const& a, SpriteQuad const& b) {
+    return std::memcmp(a.v, b.v, sizeof a.v) == 0 && a.u == b.u && a.vv == b.vv && a.w == b.w && a.h == b.h &&
+           std::memcmp(a.col, b.col, sizeof a.col) == 0 && std::memcmp(a.mode, b.mode, sizeof a.mode) == 0 &&
+           std::memcmp(a.tex, b.tex, sizeof a.tex) == 0;
+}
+
+// the HD load against the stock one: false (and a FAIL [hd]) unless they are the same
+bool same(std::string const& tag, Assets const& want, Assets const& got) {
+    std::string bad;
+    if (want.have_window != got.have_window || want.have_moji != got.have_moji || want.have_gauge != got.have_gauge ||
+        want.have_title != got.have_title || want.have_wtitle != got.have_wtitle)
+        bad = "pieces differ";
+    else if (want.log != got.log) bad = "log differs";
+    else if (std::memcmp(want.widths, got.widths, sizeof want.widths) != 0) bad = "widths differ";
+    else if (std::memcmp(want.title, got.title, sizeof want.title) != 0) bad = "title glyphs differ";
+    else if (std::memcmp(want.wtitle, got.wtitle, sizeof want.wtitle) != 0) bad = "window title glyphs differ";
+    else {
+        bool frame = want.frame.size() == got.frame.size();
+        for (std::size_t s = 0; frame && s < want.frame.size(); ++s) {
+            frame = want.frame[s].size() == got.frame[s].size();
+            for (std::size_t k = 0; frame && k < want.frame[s].size(); ++k) frame = same_quad(want.frame[s][k], got.frame[s][k]);
+        }
+        if (!frame) bad = "frame recipe differs";
+        else if (want.atlas.size() != got.atlas.size()) bad = "atlas size " + std::to_string(got.atlas.size());
+        else {
+            std::size_t diff = 0, first = 0;
+            for (std::size_t i = 0; i < want.atlas.size(); ++i)
+                if (want.atlas[i] != got.atlas[i] && diff++ == 0) first = i;
+            if (diff)
+                bad = std::to_string(diff) + " atlas texels differ, the first at " + std::to_string(first % kAtlasW) + "," +
+                      std::to_string(first / kAtlasW);
+        }
+    }
+    if (bad.empty()) return true;
+    fail("hd", tag + ": " + bad + " (" + got.log + ")");
+    return false;
+}
+
+double load_ms(std::string const& inst) {
+    std::vector<double> t;
+    for (int i = 0; i < 7; ++i) {
+        Assets a;
+        double const t0 = qpc_us();
+        a.load(inst, 6, 39542, true);
+        t.push_back((qpc_us() - t0) / 1000);
+    }
+    std::sort(t.begin(), t.end());
+    return t[t.size() / 2];
+}
+
+}  // namespace hd_fix
+
+void hd_checks(std::string const& install, std::string const& dir) {
+    using namespace hd_fix;
+    std::string why;
+    Assets stock[9], stock_m;
+    for (int t = 1; t <= 8; ++t) stock[t].load(install, t, 39542, true);
+    stock_m.load(install, 6, 39542, false);
+    if (!stock[6].have_window || !stock[6].title_ok() || !stock[6].have_wtitle || !stock[6].have_gauge) {
+        fail("hd", "the stock install does not load every piece: " + stock[6].log);
+        return;
+    }
+    int loads = 0;
+    std::string hd8;
+    for (int s : {2, 4, 8})
+        for (bool sheets : {true, false}) {
+            std::string const tag = std::to_string(s) + "x, sheets " + (sheets ? "scaled" : "left alone");
+            std::string const inst = dir + "hd" + std::to_string(s) + (sheets ? "s" : "a") + "\\";
+            bool const all = s == 8 && sheets;
+            std::vector<int> types = {6};
+            if (all) types = {1, 2, 3, 4, 5, 6, 7, 8};
+            Opts o;
+            o.s = s;
+            o.sheets = sheets;
+            if (!write_install(install, inst, o, types, false, why)) { fail("hd", tag + ": " + why); continue; }
+            for (int t : types) {
+                Assets a, m;
+                a.load(inst, t, 39542, true);
+                same(tag + ", window type " + std::to_string(t), stock[t], a);
+                ++loads;
+                if (t == 6) {
+                    m.load(inst, t, 39542, false);
+                    same(tag + ", measured only", stock_m, m);
+                    ++loads;
+                }
+            }
+            if (all) hd8 = inst;
+            else rm_tree(inst);
+        }
+    // 3 times is not a scale a pack makes: refused by its size, the rest still loads
+    {
+        std::string const inst = dir + "hd3\\";
+        Opts o;
+        o.newtex_s = 3;
+        if (!write_install(install, inst, o, {6}, false, why)) fail("hd", "3x: " + why);
+        else {
+            Assets a;
+            a.load(inst, 6, 39542, true);
+            if (a.have_window || a.log.find("newtex 384x384 not 128x128") == std::string::npos || !a.have_moji || !a.title_ok())
+                fail("hd", "3x newtex not refused by its size, or the rest did not load: " + a.log);
+        }
+        rm_tree(inst);
+    }
+    // an HD newtex whose pixels stop short: enough for the game's 128 rows, not for the 256 a 2x one is read
+    // for. Refused, not read past the end of the DAT.
+    {
+        std::string const inst = dir + "hdcut\\";
+        Opts o;
+        o.newtex_s = 2;
+        o.cut = true;
+        if (!write_install(install, inst, o, {6}, false, why)) fail("hd", "cut short: " + why);
+        else {
+            Assets a;
+            a.load(inst, 6, 39542, true);
+            if (a.have_window || a.log.find("pixels past the end of the DAT") == std::string::npos)
+                fail("hd", "a 2x newtex cut short was not refused by its bytes: " + a.log);
+        }
+        rm_tree(inst);
+    }
+    if (!hd8.empty()) {
+        double const ms1 = load_ms(install), ms8 = load_ms(hd8);
+        std::printf("  hd: %d loads compared; Assets::load (window type 6 + menu DAT, decoded), median of 7: stock %.1f ms, 8x %.1f ms\n",
+                    loads, ms1, ms8);
+        rm_tree(hd8);
+    }
+}
+
+// test_build hdinstall <install> <out dir> [scale]: the HD copy build_render_test.sh can be pointed at
+int hd_install_main(std::string install, std::string out, int s) {
+    if (install.back() != '\\') install += '\\';
+    if (out.back() != '\\') out += '\\';
+    if (s != 2 && s != 4 && s != 8) { std::printf("hdinstall: scale 2, 4 or 8\n"); return 2; }
+    hd_fix::Opts o;
+    o.s = s;
+    std::string why;
+    if (!hd_fix::write_install(install, out, o, {1, 2, 3, 4, 5, 6, 7, 8}, true, why)) {
+        std::printf("hdinstall: %s\n", why.c_str());
+        return 1;
+    }
+    std::printf("hdinstall: %dx copy of %s in %s\n", s, install.c_str(), out.c_str());
+    return 0;
+}
+
 void review_checks(std::string const& install) {
     std::string const dir = temp_dir();
     int const f0 = g_fail;
@@ -1155,8 +1567,9 @@ void review_checks(std::string const& install) {
     title_checks();
     recipe_checks(install, dir);
     format_checks(install, dir);
+    hd_checks(install, dir);
     handles_checks();
-    std::printf("  review checks (decode sig pic read clamp title recipe assets fmt handles): %d failed\n", g_fail - f0);
+    std::printf("  review checks (decode sig pic read clamp title recipe assets fmt hd handles): %d failed\n", g_fail - f0);
 }
 
 #endif
@@ -1254,10 +1667,14 @@ void bench(std::vector<FixState> const& fx) {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::printf("usage: test_build dump|check|bench <install dir> <fixtures dir> [ref.bin]\n");
+        std::printf("usage: test_build dump|check|bench <install dir> <fixtures dir> [ref.bin]\n"
+                    "       test_build hdinstall <install dir> <out dir> [scale]\n");
         return 2;
     }
     std::string const mode = argv[1], install = argv[2], fix = argv[3];
+#ifdef NUI_HAVE_REVIEW_CHECKS
+    if (mode == "hdinstall") return hd_install_main(install, fix, argc > 4 ? std::atoi(argv[4]) : 8);
+#endif
     static Assets a;
     if (!a.load(install, 6, 39542, false) || !a.have_window) {
         std::printf("test_build: cannot load the window art from %s: %s\n", install.c_str(), a.log.c_str());
