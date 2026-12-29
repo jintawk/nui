@@ -15,11 +15,13 @@
 # Outputs in NUI_TEST_OUT/build (default %TEMP%/nui_test/build); the game install is only read.
 set -e
 cd "$(dirname "$0")"
+. ./host.sh
 GXX="${NUI_GXX:-i686-w64-mingw32-g++}"
 LUA="${NUI_LUA:-/c/Program Files (x86)/Lua/5.1/lua.exe}"
+RUN="${NUI_RUN:-}"
 TOP="${NUI_TEST_OUT:-${TEMP:-/tmp}/nui_test}"
 OUT="$TOP/build"
-FFXI_COPY="${NUI_FFXI_COPY:?set NUI_FFXI_COPY to an unpacked FFXiMain.dll}"
+FFXI_COPY="${NUI_FFXI_COPY:?set NUI_FFXI_COPY to a copy of FFXiMain.dll as shipped, outside the install}"
 INSTALL="${NUI_FFXI_DIR:-C:\\Program Files (x86)\\PlayOnline\\SquareEnix\\FINAL FANTASY XI\\}"
 FLAGS="-std=c++17 -O2 -m32 -Wall -Wextra"
 LINK="-static -static-libgcc -static-libstdc++"
@@ -41,7 +43,7 @@ lib() {
     for p in $pids; do wait "$p" || rc=1; done
     [ $rc = 0 ] || return 1
     rm -f "$dir/libnui.a"
-    ar rcs "$dir/libnui.a" "$dir"/obj/*.o
+    "$AR" rcs "$dir/libnui.a" "$dir"/obj/*.o
 }
 # exe <dir> <flags...>: lib + test_build.exe + the module the pixel check loads (luaopen__nuitest)
 exe() {
@@ -66,16 +68,16 @@ wait $r2 || rc=1
 wait $r3 || rc=1
 [ $rc = 0 ] || { echo "FAIL [build] test_build did not build"; exit 1; }
 echo "== test_build: the reference's records"
-"$OUT/ref/test_build.exe" dump "$INSTALL" "$FIX_W" "$(cygpath -w "$OUT/ref.bin")"
+$RUN "$OUT/ref/test_build.exe" dump "$INSTALL" "$FIX_W" "$(cygpath -w "$OUT/ref.bin")"
 echo "== test_build: the library against them"
-"$OUT/new/test_build.exe" check "$INSTALL" "$FIX_W" "$(cygpath -w "$OUT/ref.bin")"
+$RUN "$OUT/new/test_build.exe" check "$INSTALL" "$FIX_W" "$(cygpath -w "$OUT/ref.bin")"
 
 # pixels <dir a> <dir b> <log>: the five states drawn by both modules, back buffers compared
 pixels() {
     rm -rf "$OUT/px"; mkdir -p "$OUT/px"
     for side in a b; do
         if [ $side = a ]; then d="$1"; else d="$2"; fi
-        "$LUA" test_build_pixels.lua "$(cygpath -m "$OUT/FFXiMain.dll")" "$(cygpath -m "$OUT")" "$(cygpath -m "$d/nuitest.dll")" \
+        $RUN "$LUA" test_build_pixels.lua "$(cygpath -m "$OUT/FFXiMain.dll")" "$(cygpath -m "$OUT")" "$(cygpath -m "$d/nuitest.dll")" \
             "$(cygpath -m "$PWD/fixtures")" "$INSTALL" "$(cygpath -m "$OUT/px")/$side" || return 2
     done
     same=0; differ=0
@@ -92,8 +94,8 @@ pixels "$OUT/ref" "$OUT/new" || { echo "FAIL [pixels] the library's frames diffe
 
 if [ "$1" = "--bench" ]; then
     echo "== bench"
-    "$OUT/ref/test_build.exe" bench "$INSTALL" "$FIX_W"
-    "$OUT/new/test_build.exe" bench "$INSTALL" "$FIX_W"
+    $RUN "$OUT/ref/test_build.exe" bench "$INSTALL" "$FIX_W"
+    $RUN "$OUT/new/test_build.exe" bench "$INSTALL" "$FIX_W"
 fi
 
 [ "$1" = "--self-test" ] || { echo "build path tests: all pass"; exit 0; }
@@ -102,14 +104,22 @@ fi
 FAULTS="FAST_CLIPPED:quad PARSE_NO_TERM:parse MERGE_OVERLAP:merge MERGE_GREY:merge
 ERR_SUBSTR:decode NO_SIZE_CHECK:decode NO_SIGNATURE:sig SUM32:pic LUA_READS_ALL:read NO_CLAMP:clamp
 TITLE_NO_GUARD:title RECIPE_LAST:recipe NO_WIDTH_CACHE:assets HANDLES_RESTART:handles
-DXT_ONLY:fmt ANSI_PATHS:fmt HD_NO_SCALE:hd HD_BOTH_AXES:hd HD_EXACT_1X:hd"
+PAGE_NO_GUTTER:pages PAGE_EVICT_DRAWN:pages PAGE_EVICT_BUILD:pages PAGE_STALE_JOB:pages PAGE_NO_IDLE:pages PAGE_NO_CLEAR:pages PAGE_KEEP_ON_DEVICE:pages
+DXT_ONLY:fmt ANSI_PATHS:fmt HD_NO_SCALE:hd HD_BOTH_AXES:hd HD_EXACT_1X:hd HD_MIXED_ALPHA:hd HD_STRIP_ORDER:hd HD_WHOLE_IMAGE:hd HD_PALETTE_KEPT:fmt
+MENU_REREAD:assets MENU_ANY_DIR:assets MENU_NO_RECHECK:assets DLL_NO_OVERLAP:assets BASE_FIXED:assets BASE_NO_PIXELS:assets SCROLL_TIGHT:scroll SCROLL_ICON_BOX:scroll SCROLL_ICON_POINT:scroll
+SCROLL_FONT_TIGHT:scroll STALE_ORDER:scroll MERGE_SHARED:merge MERGE_ORDER_SHORT:merge ICON_DAT_STICKY:handles ORDER_CORNER:order"
+# font.cpp (font_checks.hpp)
+FAULTS="$FAULTS FONT_UTF8_LAX:futf FONT_NO_GUTTER:fpack FONT_BIG_PAGE:fpack
+FONT_KEY_NO_PX:fkey FONT_KEY_NO_WEIGHT:fkey FONT_KEY_NO_NAME:fkey FONT_KEY_NO_HEAD:fkey
+FONT_ALPHA:fpage FONT_STRIDE:fpage FONT_MISSING_BOX:fpage FONT_NO_RECHECK:fpage FONT_TRUST_BOX:fpage
+FONT_SUBST:fname FONT_LONG_NAME:fname FONT_NAMES_UNBOUNDED:fname FONT_HAVE_OWN_RULE:fname FONT_LEAK:fgdi FONT_EAGER:fgdi FONT_NO_RESERVE:fops"
 echo "== build self-test: every fault variant must fail its check"
 caught=0; missed=0
 for ft in $FAULTS; do
     f="${ft%%:*}"; t="${ft##*:}"
     dir="$OUT/fault_$f"
-    exe "$dir" "-DNUI_FAULT_$f" > "$dir.build.log" 2>&1 || { echo "build failed: $f"; cat "$dir.build.log"; exit 1; }
-    if "$dir/test_build.exe" check "$INSTALL" "$FIX_W" "$(cygpath -w "$OUT/ref.bin")" > "$dir/check.log" 2>&1; then
+    exe "$dir" "-DNUI_FAULT_$f" > "$dir.build.log" 2>&1 || { cat "$dir.build.log"; echo "FAIL [build] NUI_FAULT_$f did not build"; exit 1; }
+    if $RUN "$dir/test_build.exe" check "$INSTALL" "$FIX_W" "$(cygpath -w "$OUT/ref.bin")" > "$dir/check.log" 2>&1; then
         echo "NOT CAUGHT  NUI_FAULT_$f by [$t] (log $dir/check.log)"; missed=$((missed + 1))
     else
         why=$(grep -m1 "^FAIL \[$t\]" "$dir/check.log" || true)

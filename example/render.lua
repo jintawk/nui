@@ -12,7 +12,7 @@
     Needs, through the environment:
         NUI_DEMO_DLL    the module built by build.sh      (default example/out/_nuidemo.dll)
         NUI_TEST_HOST   directory holding cr_testhost.dll (built by test/build_test.sh)
-        NUI_FFXI_COPY   an unpacked copy of FFXiMain.dll  (never the installed one)
+        NUI_FFXI_COPY   a copy of FFXiMain.dll as shipped (never the installed one)
         NUI_FFXI_DIR    your FINAL FANTASY XI install directory (read-only: fonts, window art, icons)
         NUI_BG          optional raw BGRA 3840x2160 backdrop to draw over
 ]]
@@ -22,7 +22,7 @@ package.path = HERE .. '?.lua;' .. package.path
 
 local DLL = os.getenv('NUI_DEMO_DLL') or (HERE .. 'out/_nuidemo.dll')
 local HOST = os.getenv('NUI_TEST_HOST') or error('set NUI_TEST_HOST to the directory holding cr_testhost.dll')
-local COPY = os.getenv('NUI_FFXI_COPY') or error('set NUI_FFXI_COPY to an unpacked FFXiMain.dll')
+local COPY = os.getenv('NUI_FFXI_COPY') or error('set NUI_FFXI_COPY to a copy of FFXiMain.dll as shipped')
 local DIR = os.getenv('NUI_FFXI_DIR') or error('set NUI_FFXI_DIR to your FINAL FANTASY XI install')
 local BG = os.getenv('NUI_BG')
 

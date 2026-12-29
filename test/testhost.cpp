@@ -23,6 +23,7 @@ void(__cdecl* setfield)(lua_State*, int, char const*);
 void(__cdecl* pushnumber)(lua_State*, double);
 void(__cdecl* pushstring)(lua_State*, char const*);
 void(__cdecl* pushboolean)(lua_State*, int);
+void(__cdecl* pushnil)(lua_State*);
 double(__cdecl* tonumber)(lua_State*, int);
 char const*(__cdecl* tolstring)(lua_State*, int, std::size_t*);
 
@@ -111,11 +112,36 @@ int __cdecl l_bg(lua_State* L) {
     return 1;
 }
 
-// frame(site hex string) -> hresult: BeginScene, then the wrapper at `site` with ecx = renderer
+// Why `s` is not the address of FFXiMain's EndScene wrapper, patched or not (UiHook.h), or null: a call to
+// anything else ends the process. status().site is "00000000" while the hook is not in, and nil before start().
+char const* bad_site(char const* s, std::uintptr_t& site) {
+    char* end = nullptr;
+    site = s ? static_cast<std::uintptr_t>(std::strtoul(s, &end, 16)) : 0;
+    if (!s || end == s || *end) return "frame expects status().site, a hex string";
+    if (!site) return "frame: no hook yet (site is 0)";
+    MEMORY_BASIC_INFORMATION r {};
+    DWORD const code = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (!VirtualQuery(reinterpret_cast<void const*>(site), &r, sizeof(r)) || r.State != MEM_COMMIT || !(r.Protect & code) ||
+        (r.Protect & PAGE_GUARD) || site + 13 > reinterpret_cast<std::uintptr_t>(r.BaseAddress) + r.RegionSize)
+        return "frame: site is not code";
+    auto const* const b = reinterpret_cast<unsigned char const*>(site);
+    bool const patched = b[0] == 0xE9 && b[5] == 0x90;
+    if ((!patched && std::memcmp(b, "\x8B\x41\x0C\x50\x8B\x08", 6) != 0) || std::memcmp(b + 6, "\xFF\x91\x8C\x00\x00\x00\xC3", 7) != 0)
+        return "frame: site is not the EndScene wrapper";
+    return nullptr;
+}
+
+// frame(site hex string) -> hresult | nil, why: BeginScene, then the wrapper at `site` with ecx = renderer
 int __cdecl l_frame(lua_State* L) {
     std::size_t n = 0;
     char const* s = tolstring(L, 1, &n);
-    auto const site = static_cast<std::uintptr_t>(std::strtoul(s ? s : "0", nullptr, 16));
+    std::uintptr_t site = 0;
+    char const* why = bad_site(s, site);
+    if (!why && !g_dev) why = "frame: make_device() first";
+#ifdef NUI_FAULT_FRAME_ANY_SITE           // self-test: nothing is refused (and nothing called: that ends the process)
+    if (why) { pushnumber(L, 0); return 1; }
+#endif
+    if (why) { pushnil(L); pushstring(L, why); return 2; }
     using Wrapper = long(__fastcall*)(void*, void*);       // fastcall: ecx = renderer, no stack args
     g_dev->BeginScene();
     long const hr = reinterpret_cast<Wrapper>(site)(&g_renderer, nullptr);
@@ -385,7 +411,7 @@ extern "C" __declspec(dllexport) int __cdecl luaopen_cr_testhost(lua_State* L) {
     if (!m || !bind(m, createtable, "lua_createtable") || !bind(m, pushcclosure, "lua_pushcclosure") ||
         !bind(m, setfield, "lua_setfield") || !bind(m, pushnumber, "lua_pushnumber") ||
         !bind(m, pushstring, "lua_pushstring") || !bind(m, pushboolean, "lua_pushboolean") ||
-        !bind(m, tonumber, "lua_tonumber") || !bind(m, tolstring, "lua_tolstring"))
+        !bind(m, pushnil, "lua_pushnil") || !bind(m, tonumber, "lua_tonumber") || !bind(m, tolstring, "lua_tolstring"))
         return 0;
     createtable(L, 0, 8);
     struct Fn { char const* name; lua_CFunction f; };

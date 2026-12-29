@@ -1,0 +1,3 @@
+LIBRARY "_bagdemo.dll"
+EXPORTS
+    luaopen__bagdemo

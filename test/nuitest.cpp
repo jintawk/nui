@@ -38,6 +38,13 @@ extern "C" unsigned long __cdecl nui_test_decode_ms() {
     return fn ? fn() : 0;
 }
 
+// test_render's "ir" and "pg": each icon's cut on the decode thread sleeps first (src/host.cpp cut_one)
+extern "C" unsigned long __cdecl nui_test_icon_ms() {
+    typedef unsigned long(__cdecl * ms_fn)();
+    static ms_fn fn = reinterpret_cast<ms_fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA(nullptr), "test_icon_ms")));
+    return fn ? fn() : 0;
+}
+
 namespace {
 nui::HostConfig const kConfig {NUITEST_NAME, "1.0.0-test"};
 }  // namespace

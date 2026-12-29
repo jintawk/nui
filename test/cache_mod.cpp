@@ -37,7 +37,11 @@ BOOL WINAPI counted_module_handle(DWORD flags, LPCSTR at, HMODULE* out) {
 }
 }  // namespace
 #define GetModuleHandleExA counted_module_handle
+#ifndef NUITEST_CACHE_131
 #include "../src/NuiCache/NuiCache.h"
+#else
+#include "cache_131/NuiCache.h"
+#endif
 #undef GetModuleHandleExA
 
 #ifndef NUITEST_NAME

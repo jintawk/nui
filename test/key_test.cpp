@@ -287,6 +287,7 @@ int run_nomatch() {
     unsigned char before[0x100];
     std::memcpy(before, code, sizeof(before));
     KeyBus* bus = keyhook_attach();
+    if (!bus) { check("bus", false); return 1; }
     int const r = keyhook_join(bus, "a");
     check("NOMATCH: refused for good", r == KEYHOOK_JOIN_BLOCKED && keyhook_state(bus) == KEYHOOK_BLOCKED, bus->status);
     check("NOMATCH: the status says why", has(bus->status, "were not found"), bus->status);

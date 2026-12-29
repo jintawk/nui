@@ -16,7 +16,9 @@
 local L = {}
 L.__index = L
 
-local fmt, concat = string.format, table.concat
+-- Windower's libraries (tables, sets, lists, config, packets, resources) replace table.concat with a Lua
+-- loop that copies the whole result for every element. _raw holds the original once they are loaded.
+local fmt, concat = string.format, _raw and _raw.table and _raw.table.concat or table.concat
 
 -- round to a whole pixel: the game's art is pixel art, so fractional coordinates blur it
 local function px(n) return fmt('%d', n >= 0 and n + 0.5 or n - 0.5) end
@@ -52,6 +54,15 @@ end
 -- y is the window's top edge; the glyphs are placed on the frame exactly as the game places its own.
 function L:wtitle(x, y, s, colour)
     return self:add('M', px(x), px(y), colour or 'C0C0C0FF', s)
+end
+
+--- Text in a system font: `font` is a handle from nui.font(). y is the top of the line, s is UTF-8.
+-- shadow=true draws it in black first, a pixel right and down. added=true adds it to what is under it, as the
+-- game's own text is: for text beside b:text() in the same colours. Without it the colour is drawn as it is.
+-- x and y are not rounded here: nui puts every glyph on a whole pixel of the screen, which a unit need not be.
+function L:font(font, x, y, s, colour, shadow, added)
+    local style = (shadow and 1 or 0) + (added and 2 or 0)
+    return self:add('F', fmt('%d', font), fmt('%.7g', x), fmt('%.7g', y), colour or 'FFFFFFFF', fmt('%d', style), s)
 end
 
 --- A solid rectangle.

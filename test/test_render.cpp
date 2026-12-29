@@ -1,13 +1,13 @@
 // test_render.cpp - the shared texture cache through the WHOLE renderer (nui design E, step 5b):
 // separate module DLLs built from src (nuitest.cpp, see build_render_test.sh), driven
 // through their real Lua API (the stock lua5.1.dll, as Windower drives an addon), drawing through
-// UiHook's patch of a real (unpacked copy of) FFXiMain.dll's EndScene wrapper on a real D3D8 device,
+// UiHook's patch of a real FFXiMain.dll's (a copy, as shipped) EndScene wrapper on a real D3D8 device,
 // LoadLibrary'd and FreeLibrary'd in any order, with or without stop(). Pixels are read back from the
 // device's back buffer; the cache is inspected through its mapping.
 //
 //   test_render.exe <dll dir> <FFXiMain.dll copy> <ffxi install dir> <fixtures dir>
 //                   [--only t1,t2] [--golden golden_fmt.json] [--update-golden] [--d3d8 path\D3D8.dll]
-//                   [--big big.png]
+//                   [--big big.png] [--lua path\lua5.1.dll] [--shots dir]
 //
 // Tests (FAIL lines carry the tag the self-test looks for):
 //   e1     two modules, one layer each: one atlas / icon / picture entry each, holders {a, b}, the same
@@ -40,7 +40,8 @@
 //   ic     1.2.0 item icons cut on the worker: new ids, ids back after the grace time: zero file reads on the
 //          render thread; an atlas a module held at start() and that went before the first frame: the render
 //          thread asks the worker, or after a second reads it itself (counted)
-//   lk     1.2.0 a second thread draws frames while 300 layers of 1,500 quads are sent: no torn frame, the
+//   lk     1.2.0 a second thread draws frames while layers of 1,500 quads are sent (300, and on until 50
+//          frames are drawn, for at most 20 s more): no torn frame, the
 //          render thread never waits over 50 us for the lock (the build is outside it)
 //   bench  16 icons in a row (16 textures) vs 16 quads of one texture: batches and microseconds a frame
 //   pd     1.2.1 pictures: a first load is read, hashed and sized on the Lua thread and decoded on the
@@ -49,6 +50,32 @@
 //          sweep that left 1.1.0 blank; wintype the same for the atlas; an offline frame on the Lua thread
 //          waits for the decode; freed while decoded, stop() while decoded, an undecodable body, and
 //          FreeLibrary while decoded (the thread keeps the module mapped). Needs --big (make_big_png.py)
+//   ir     item icons are cut on the decode thread: a first layer reads no icon on the Lua thread and does not
+//          wait; icons go before queued pictures; stop() and FreeLibrary while one is cut
+//   cp     what one draw may make: 100 new icons at most 16 textures a draw, all there in the end; a picture over
+//          the byte limit still comes; textures from the cache are not counted; a frame on the Lua thread is complete;
+//          a new device under an idle addon: its icons are cut within the draws' time, and all come back
+//   bk     100 layers of new icons while nothing is drawn: the cuts nobody waits for any more are not kept
+//   pg     icons on pages (icon_pages(true)): frames equal to one texture per icon (32 and 24 px, tinted, grey,
+//          clipped, scale 1.5), 620 icons in 3 batches and no cache entry; a reused cell never shows its former
+//          icon; more icons than cells; a new device; a failed cut; idle pages, stop() and FreeLibrary leave no
+//          texture; beside a module without pages, in both load orders
+//   sc     fractional scales, window types 1-8: a row's pixels on the same texel column are the same colour (no
+//          broken rows, no ticks at tile edges); tiled picture quads: every pixel is the texel under it; at whole
+//          scales nothing is moved: the pixels of the same quads made larger at scale 1
+//   ss     a scroll step at scales 1.1-1.5 costs no more than a few of one at scale 1, on pages of 1,500-9,000 quads
+//   od     order(): two modules fill the same rectangle; the higher order is on top, equal ones by slot,
+//          set before start or while running, kept across stop and start; anything but a whole number refused
+//   mo     screen(): f outside 0.25-4 is the nearest limit, on the screen and in the second result; what is no finite
+//          number refused; mouse(): the middle of a quad as Windower's event reports it, at UI scales 1-3, is its middle
+//   cl     lua_close without stop(), the DLL loaded by Lua: while the render thread is in the module's draw (it leaves
+//          before the DLL is freed), during a decode (mapped until it ends), opened twice, stopped before, never started,
+//          started after another state that had it open closed
+//   st     everything at once beside a render thread that never stops (NUI_STRESS_SECONDS, 5 if not set)
+//   tf ts tn   system fonts: the pixels, the pages, a module without any (font_render.hpp)
+//   th     thin plain-colour quads at scales 0.5-1.75: every line drawn, lines of one thickness equally thick,
+//          outlines closed, stacked rows without gaps, frames beside their pictures and at no extra batch, a line over
+//          the picture it has to cover
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
@@ -77,7 +104,25 @@ extern "C" __declspec(dllexport) unsigned long __cdecl test_now() { return stati
 // 1.2.5 (ex): the site set here throws std::bad_alloc once, inside the module (src/host.cpp NUI_TEST_THROW);
 // 1.2.6 (rv): g_throw_extra more times at the same site
 volatile LONG g_throw_site = 0, g_throw_extra = 0;
+// cl: a draw of nuitest_c.dll that takes long: site 2 is in the draw, with its lock held
+volatile LONG g_draw_ms = 0, g_in_draw = 0;
+volatile LONG g_draw_b_ms = 0, g_in_draw_b = 0;       // the same for nuitest_b.dll
+bool called_from(void* ret, char const* dll) {
+    HMODULE m = nullptr;
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              static_cast<char const*>(ret), &m) && m && m == GetModuleHandleA(dll);
+}
 extern "C" __declspec(dllexport) int __cdecl test_throw(int site) {
+    if (site == 2 && g_draw_ms && called_from(__builtin_return_address(0), "nuitest_c.dll")) {
+        InterlockedExchange(&g_in_draw, 1);
+        Sleep(static_cast<DWORD>(g_draw_ms));
+        InterlockedExchange(&g_in_draw, 0);
+    }
+    if (site == 2 && g_draw_b_ms && called_from(__builtin_return_address(0), "nuitest_b.dll")) {
+        InterlockedExchange(&g_in_draw_b, 1);
+        Sleep(static_cast<DWORD>(g_draw_b_ms));
+        InterlockedExchange(&g_in_draw_b, 0);
+    }
     if (InterlockedCompareExchange(&g_throw_site, 0, site) != site) return 0;
     if (g_throw_extra > 0) {
         InterlockedDecrement(&g_throw_extra);
@@ -88,6 +133,9 @@ extern "C" __declspec(dllexport) int __cdecl test_throw(int site) {
 // 1.2.6 (tl): every decode on a module's decode thread first sleeps this long (src/host.cpp decode_one)
 volatile LONG g_decode_ms = 0;
 extern "C" __declspec(dllexport) unsigned long __cdecl test_decode_ms() { return static_cast<unsigned long>(g_decode_ms); }
+// ir, pg: every icon's cut on a module's decode thread first sleeps this long (src/host.cpp cut_one)
+volatile LONG g_icon_ms = 0;
+extern "C" __declspec(dllexport) unsigned long __cdecl test_icon_ms() { return static_cast<unsigned long>(g_icon_ms); }
 void advance(LONG ms) { InterlockedExchangeAdd(&g_now, ms); }
 
 // ---- results ------------------------------------------------------------------------------------
@@ -112,6 +160,7 @@ struct lua_State;
 typedef int(__cdecl* lua_CFunction)(lua_State*);
 struct LuaFns {
     lua_State*(__cdecl* newstate)();
+    void(__cdecl* close)(lua_State*);
     void(__cdecl* openlibs)(lua_State*);
     int(__cdecl* loadstring)(lua_State*, char const*);
     int(__cdecl* pcall)(lua_State*, int, int, int);
@@ -130,10 +179,11 @@ bool bindf(HMODULE m, T& fn, char const* name) {
     return fn != nullptr;
 }
 
+std::string g_lua_dll = "C:\\Program Files (x86)\\Lua\\5.1\\lua5.1.dll";      // --lua
 bool lua_init() {
-    HMODULE m = LoadLibraryA("C:\\Program Files (x86)\\Lua\\5.1\\lua5.1.dll");
+    HMODULE m = LoadLibraryA(g_lua_dll.c_str());
     if (!m) return false;
-    bool ok = bindf(m, g_l.newstate, "luaL_newstate") && bindf(m, g_l.openlibs, "luaL_openlibs") &&
+    bool ok = bindf(m, g_l.newstate, "luaL_newstate") && bindf(m, g_l.close, "lua_close") && bindf(m, g_l.openlibs, "luaL_openlibs") &&
               bindf(m, g_l.loadstring, "luaL_loadstring") && bindf(m, g_l.pcall, "lua_pcall") &&
               bindf(m, g_l.tolstring, "lua_tolstring") && bindf(m, g_l.settop, "lua_settop") &&
               bindf(m, g_l.gettop, "lua_gettop") && bindf(m, g_l.pushcclosure, "lua_pushcclosure") &&
@@ -250,6 +300,8 @@ void fill_bg() {
         for (int x = 0; x < W; ++x) r[x] = 0xFF000000u | g_fill;
     }
 }
+
+std::vector<std::uint32_t> grab();          // the whole back buffer (font_render.hpp)
 
 struct Rect { int x0, y0, x1, y1; };
 std::uint64_t hash_rect(Rect r) {
@@ -426,7 +478,13 @@ SIZE_T private_usage() {
     PROCESS_MEMORY_COUNTERS_EX pmc {};
     pmc.cb = sizeof(pmc);
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
-    return pmc.PrivateUsage;
+    if (pmc.PrivateUsage) return pmc.PrivateUsage;
+    // Wine reports 0: the committed private regions, added up
+    SIZE_T total = 0;
+    MEMORY_BASIC_INFORMATION r;
+    for (char* p = nullptr; VirtualQuery(p, &r, sizeof(r)); p = static_cast<char*>(r.BaseAddress) + r.RegionSize)
+        if (r.State == MEM_COMMIT && r.Type == MEM_PRIVATE) total += r.RegionSize;
+    return total;
 }
 
 ULONG g_dev_base = 0;                // the device's refcount with no module texture alive
@@ -729,6 +787,7 @@ void golden_kind(char const* kind, std::uint32_t fmt, char const* key, std::uint
           "(or the game's DATs changed: --update-golden after checking)", key, hex64(hash).c_str(), gh->second.c_str(), fmt);
 }
 
+void font_golden();                        // font_render.hpp
 int const kIcons[] = {4165, 12345, 16384, 20000, 28000, 13};
 
 void t_e7() {
@@ -783,6 +842,7 @@ void t_e7() {
         check(w == 64 && hh == 48, "e7", "picture %dx%d, want 64x48", w, hh);
         golden_kind("picture", nc_detail::entries(h)[pe[0]].fmt, "picture.hash", nc_fnv1a64(px.data(), px.size() * 4));
     }
+    font_golden();
     // nobody draws the icons: unheld, alive for the grace time, found again within it, then released
     lua("A.layer(1) A.layer(2) B.layer(2)");
     frame("e7");
@@ -1427,6 +1487,7 @@ void t_vc() {
 
 // ---- 1.2.0: layer_pos at the same place builds nothing (lp) ------------------------------------------
 
+bool test_font();                         // font_render.hpp
 void t_lp() {
     Mod a;
     if (!load(a, "nuitest_a.dll", "A")) return;
@@ -1453,6 +1514,72 @@ void t_lp() {
     check(pixel(130, 630) == red, "lp", "removing the clip was ignored");
     check(lua("local p = A.prof() return p.builds .. ' ' .. p.pos_same") == "3 1", "lp", "builds/same after the clips: %s",
           lua("return 0").c_str());
+    // a scroll step runs the commands in its clip only, draws what a layer sent anew at that place draws, and
+    // starts over after a new text or window type
+    lua("local t = {} for i = 0, 199 do t[#t + 1] = ('R\\t0\\t%%d\\t%%d\\t%%d\\tFF%%02X80FF'):format(i * 10, 20 + i, i * 10 + 8, i) end "
+        "PAGE = table.concat(t, '\\n') return A.layer(5, 0, PAGE)");
+    auto const step = [&](int s) {
+        lua("A.prof() return A.layer_pos(5, 100, %d, 0, %d, 300, %d)", 600 - s, s, s + 100);
+        return lua("return A.prof().cmds");
+    };
+    check(step(30) == "200", "lp", "the first step after a new text: not every command run");
+    std::string const n = step(555);
+    check(std::atoi(n.c_str()) >= 10 && std::atoi(n.c_str()) <= 12, "lp", "a step ran %s commands (10-12 of 200 are in the clip)", n.c_str());
+    frame("lp");
+    std::uint64_t const scrolled = hash_rect(Rect {90, 590, 410, 710});
+    lua("return A.layer(5, 0, PAGE)");
+    frame("lp");
+    check(hash_rect(Rect {90, 590, 410, 710}) == scrolled, "lp", "a scrolled layer differs from the same one sent anew");
+    check(step(700) == "200", "lp", "a new text was scrolled with the old one's boxes");
+    check(step(705) != "200", "lp", "the second step ran every command");
+    lua("return A.wintype(3)");
+    check(step(710) == "200", "lp", "a new window type was scrolled with the old one's boxes");
+    lua("return A.wintype(6)");
+    // text in a system font: only the lines in the clip, the same pixels, and every command again after any change
+    // of the fonts: one opened, one freed, another scale
+    if (test_font()) {
+        lua("FP = A.font('nui test', 14) local t = {} for i = 0, 199 do t[#t + 1] = ('F\\t%%d\\t4\\t%%d\\tFFFFFFFF\\t1\\tline %%d Ag')"
+            ":format(FP, i * 18, i) end PAGE = table.concat(t, '\\n') return A.layer(5, 0, PAGE)");
+        check(step(30) == "200", "lp", "F: the first step after a new text: not every command run");
+        int off = 0, most = 0;
+        for (int k = 0; k < 24; ++k) {
+            most = std::max(most, std::atoi(step(40 + k * 137).c_str()));
+            frame("lp");
+            frame("lp");
+            std::uint64_t const moved = hash_rect(Rect {90, 590, 410, 710});
+            check(k % 6 || inked(Rect {90, 590, 410, 710}) > 500, "lp", "F: nothing drawn after step %d", k);
+            lua("return A.layer(5, 0, PAGE)");
+            frame("lp");
+            off += hash_rect(Rect {90, 590, 410, 710}) != moved;
+            step(40 + k * 137 + 1);
+        }
+        check(off == 0, "lp", "F: %d of 24 scrolled layers differ from the same one sent anew", off);
+        // each second step of the loop came right after layer(): count one after a step instead
+        most = std::atoi(step(901).c_str());
+        check(most >= 5 && most <= 9, "lp", "F: a step ran %d commands (5-9 of 200 are in the clip)", most);
+        lua("FP2 = A.font('nui test', 20)");
+        check(step(905) == "200", "lp", "F: scrolled with the boxes found before a font was opened");
+        check(step(910) != "200", "lp", "F: the second step after font() ran every command");
+        lua("return A.font_free(FP2)");
+        check(step(915) == "200", "lp", "F: scrolled with the boxes found before a font was freed");
+        lua("return A.screen(%d, %d, false, 1.25)", W, H);
+        check(step(920) == "200", "lp", "F: scrolled with the boxes of the fonts of another scale");
+        lua("return A.screen(%d, %d, false, 1)", W, H);
+        lua("A.layer(5) return A.font_free(FP)");
+    }
+    // a step that runs out of memory leaves the layer where it was: the same call again moves it, and is not taken
+    // for no change
+    lua("return A.layer(5, 0, 'R\\t10\\t10\\t50\\t50\\tFF0000FF')");
+    lua("return A.layer_pos(5, 100, 600)");
+    InterlockedExchange(&g_throw_site, 9);
+    std::string const oom = lua("local ok, why = A.layer_pos(5, 300, 600, 0, 0, 30, 30) return tostring(ok) .. ' ' .. tostring(why)");
+    frame("lp");
+    check(oom == "nil out of memory" && pixel(130, 630) == red && pixel(320, 620) == BG, "lp", "a step without memory: '%s', %06x at the old place, %06x at the new",
+          oom.c_str(), pixel(130, 630), pixel(320, 620));
+    lua("return A.layer_pos(5, 300, 600, 0, 0, 30, 30)");
+    frame("lp");
+    check(pixel(320, 620) == red && pixel(335, 635) == BG && pixel(130, 630) == BG, "lp", "the same step again after one without memory: %06x at the new place, %06x at the old",
+          pixel(320, 620), pixel(130, 630));
     lua("A.layer(5)");
     stop(a);
     free_lib(a);
@@ -1471,14 +1598,14 @@ void t_ic() {
         icons += ln;
     }
     Rect const row {30, 690, 300, 742};
-    // 1. new ids: cut on the worker (the Lua thread) before the lock
+    // 1. new ids: cut on the decode thread, never on the render thread
     lua("A.prof()");
     lua("return A.layer(2, 0, '%s')", icons.c_str());
     frame("ic");
     std::uint64_t const ref = hash_rect(row);
-    check(lua("local p = A.prof() return p.reads_render .. ' ' .. tostring(p.reads_worker >= 5)") == "0 true", "ic",
-          "new icons: render reads %s", lua("return 0").c_str());
-    // 2. icons back after the grace time (their textures released): pixels cut again on the worker
+    std::string const cuts = lua("local p = A.prof() return p.reads_render .. ' ' .. p.icons_bg");
+    check(cuts == "0 6", "ic", "new icons: render reads, cuts on the decode thread: %s (0 6)", cuts.c_str());
+    // 2. icons back after the grace time (their textures released): pixels cut again on the decode thread
     lua("A.layer(2)");
     frame("ic");
     advance(NUICACHE_GRACE_MS + 100);
@@ -1571,17 +1698,21 @@ void t_lk() {
     HANDLE th = CreateThread(nullptr, 0, &lk_render, nullptr, 0, nullptr);
     if (!check(th != nullptr, "lk", "no render thread")) return;
     std::string sends = lua("local n = 0 for i = 1, 300 do if A.layer(6, 0, i %% 2 == 0 and LK_R or LK_G) then n = n + 1 end end return n");
+    // a slow device (Wine) draws fewer than 50 frames in that time: more sends until it has, or 20 s have passed
+    int want = 300, sent = std::atoi(sends.c_str());
+    for (DWORD const t0 = GetTickCount(); g_lk_frames < 50 && GetTickCount() - t0 < 20000; want += 10)
+        sent += int(luan("local n = 0 for i = 1, 10 do if A.layer(6, 0, i %% 2 == 0 and LK_R or LK_G) then n = n + 1 end end return n"));
     g_lk_stop = 1;
     WaitForSingleObject(th, 30000);
     CloseHandle(th);
     std::string const p = lua("local p = A.prof() return ('%%d %%d %%.1f %%.1f %%d %%.1f %%d %%d'):format(p.draws, p.waits_over_50, p.wait_max_us, "
                               "p.w_wait_max_us, p.w_waits_over_50, p.w_hold_max_us, p.render_tid, p.worker_tid)");
-    std::printf("  %ld frames on a second thread while 300 layers were sent; draws, render waits > 50 us, render wait max, "
-                "worker wait max, worker waits > 50 us, worker hold max, tids: %s\n", long(g_lk_frames), p.c_str());
+    std::printf("  %ld frames on a second thread while %d layers were sent; draws, render waits > 50 us, render wait max, "
+                "worker wait max, worker waits > 50 us, worker hold max, tids: %s\n", long(g_lk_frames), want, p.c_str());
     int draws = 0, w50 = 0;
     double wmax = 0;
     std::sscanf(p.c_str(), "%d %d %lf", &draws, &w50, &wmax);
-    check(sends == "300", "lk", "%s of 300 sends", sends.c_str());
+    check(sent == want, "lk", "%d of %d sends (the first 300: %s)", sent, want, sends.c_str());
     check(g_lk_frames >= 50 && draws >= 50, "lk", "only %ld frames (%d draws) while sending", long(g_lk_frames), draws);
     check(g_lk_torn == 0 && g_lk_bad == 0, "lk", "%ld torn frames, %ld wrong colours", long(g_lk_torn), long(g_lk_bad));
     check(w50 <= 2, "lk", "the render thread waited over 50 us %d times (max %.0f us): the worker holds the lock while it builds", w50, wmax);
@@ -1593,6 +1724,7 @@ void t_lk() {
 
 // ---- bench (C.8) -------------------------------------------------------------------------------------
 
+void frame_render_thread(char const* tag);
 void t_bench() {
     Mod a;
     if (!load(a, "nuitest_a.dll", "A")) return;
@@ -1616,6 +1748,44 @@ void t_bench() {
                 " -> %.2f us per extra batch (%s)\n", batches[0], us[0], batches[1], us[1], (us[0] - us[1]) / 15, g_d3d8.c_str());
     check(batches[0] == 16 && batches[1] == 1, "bench", "batches %.0f / %.0f", batches[0], batches[1]);
     stop(a);
+    // 600 new icons, one texture each and on pages: the first draws (on the render thread, so within the limits
+    // of one draw, every icon cut before the first of them), then the same frame again and again
+    for (int pages = 0; pages < 2; ++pages) {
+        lua("return A.icon_pages(%s)", pages ? "true" : "false");
+        start(a);
+        frame("bench");
+        lua("return A.status().calls");
+        frame("bench");
+        lua("A.prof() local t = {} for id = 4096, 20000 do if #t == 600 then break end if A.icon(id) then local i = #t "
+            "t[i + 1] = ('I\\t%%d\\t%%d\\t32\\t%%d\\tFFFFFFFF'):format(20 + i %% 36 * 34, 20 + math.floor(i / 36) * 34, id) end end "
+            "BENCH = table.concat(t, '\\n')");
+        long const f0 = GetTickCount();
+        lua("return A.layer(1, 0, BENCH)");
+        double const layer_us = luan("return A.status().build_us");
+        for (int i = 0; i < 2000 && luan("return A.status().icons_pending") > 0; ++i) Sleep(1);
+        long const cut_ms = long(GetTickCount()) - f0;
+        std::string const cut = lua("local p = A.prof() return ('%%d icons cut in %%.0f us, the longest %%.0f'):format(p.icons_bg, p.us_icons_bg, p.us_icons_bg_max)");
+        int draws = 0;
+        double first = 0, worst = 0, made = 0;
+        for (double left = 1; left > 0 && draws < 400; ++draws) {
+            frame_render_thread("bench");
+            double const t = luan("return A.status().last_us");
+            if (draws == 0) first = t;
+            worst = std::max(worst, t);
+            left = luan("BP = A.prof() return BP.capped");
+            made += luan("return BP.uploads");
+        }
+        double steady = 0;
+        for (int i = 0; i < 8; ++i) {
+            frame_render_thread("bench");
+            steady += luan("return A.status().last_us") / 8;
+        }
+        std::printf("  600 icons %s: %s batches, layer() %.0f us, %s (%ld ms), complete after %d draws, %.0f textures, first draw %.0f us, "
+                    "longest %.0f us, then %.0f us a draw\n", pages ? "on pages " : "one each ", lua("return A.status().batches").c_str(),
+                    layer_us, cut.c_str(), cut_ms, draws, made, first, worst, steady);
+        stop(a);
+        frame("bench");                   // the next test looks at an empty back buffer first
+    }
     free_lib(a);
 }
 
@@ -1655,6 +1825,13 @@ void t_pd() {
     // 1. b loads the picture nobody holds: tex_load reads, hashes and sizes it only; the decode thread
     //    decodes it; frames drawn on a render thread meanwhile skip its quad, then show it. Nothing
     //    is read or decoded on the render thread or the Lua thread.
+    // The file is read once first, so the time below is the read, the hash and the header, and never the disk: a file the
+    // system had dropped from memory took 11.9 ms here against 2.5 to 3 ms, and failed the limit in one full run in three.
+    if (std::FILE* const f = std::fopen(g_big.c_str(), "rb")) {
+        char buf[65536];
+        while (std::fread(buf, 1, sizeof buf, f) == sizeof buf) {}
+        std::fclose(f);
+    }
     lua("B.prof()");
     std::string const r1 = lua("local t = B.us() local h, w, hh = B.tex_load([[%s]], 512, 512) PD_DT = B.us() - t PD_B = h "
                                "return tostring(h) .. ' ' .. tostring(w) .. ' ' .. tostring(hh)", g_big.c_str());
@@ -1673,8 +1850,8 @@ void t_pd() {
     int dw = -1, dbg = -1, rr = -1, wants = -1, dfail = -1;
     double dec_us = 0, tl_us = 0;
     std::sscanf(p1.c_str(), "%d %d %d %d %d %lf %lf", &dw, &dbg, &rr, &wants, &dfail, &dec_us, &tl_us);
-    std::printf("  first load: tex_load %.0f us, decode on the decode thread %.0f us, %d render-thread frames before it showed\n",
-                dt_first, dec_us, frames);
+    std::printf("  first load: tex_load %.0f us (%.0f inside the module), decode on the decode thread %.0f us, %d render-thread frames before it showed\n",
+                dt_first, tl_us, dec_us, frames);
     check(dw == 0 && dbg == 1 && rr == 0 && wants == 0 && dfail == 0, "pd",
           "first load: decodes on the Lua thread %d (0), on the decode thread %d (1), render reads %d, wants %d, failed %d", dw, dbg, rr,
           wants, dfail);
@@ -1730,6 +1907,8 @@ void t_pd() {
         check(hash_rect(Rect {wr.x0 - 16, wr.y0 - 16, wr.x1 + 16, wr.y1 + 16}) == wref, "pd",
               "a's first frame in type 3 after the sweep does not show the window as b drew it");
         check(lua("local p = A.prof() return p.wants .. ' ' .. p.reads_render") == "0 0", "pd", "a's type-3 frame asked for pixels");
+    } else {
+        return;      // a's atlas is a released texture now: drawing on would crash or hang in Direct3D
     }
     lua("A.layer(2) A.wintype(6)");
     frame("pd");
@@ -1780,7 +1959,7 @@ void t_pd() {
         }
         png[24] = 8;      // bit depth; colour type 2 (RGB) next
         png[25] = 2;
-        std::memcpy(png + 33, "    IDAT", 8);   // after IHDR's 13 data bytes and its CRC: an empty IDAT
+        std::memcpy(png + 33, "\0\0\0\0IDAT", 8);   // after IHDR's 13 data bytes and its CRC: an empty IDAT
         FILE* f = std::fopen(path.c_str(), "wb");
         if (f) { std::fwrite(png, 1, sizeof(png), f); std::fclose(f); }
     };
@@ -1800,7 +1979,9 @@ void t_pd() {
     check(lua("return A.prof().decode_threads") == "0", "pd", "a decode thread outlived stop()");
 
     // 6. FreeLibrary with a decode in progress and no stop(): the thread keeps the module mapped and
-    //    unloads it when it is done (no crash, the hook and the cache let go)
+    //    unloads it when it is done (no crash, the hook and the cache let go). No frame is drawn until it has gone:
+    //    nothing in the game frees a DLL this way, and a frame on this thread would wait for the thread that holds the
+    //    last reference (host.cpp, finish_decodes_on_lua_thread). lua_close, the way of the game, is test cl
     start(a);
     lua("A.tex_load([[%s]], 300, 300)", g_big.c_str());
     free_lib(a);
@@ -1916,6 +2097,33 @@ void t_ex() {
         check(live1 == live0, "ex", "start(): %.0f Assets alive after the throw, %.0f before (one leaked)", live1, live0);
         stop(c);
         free_lib(c);
+    }
+    // 5. a picture's decode, then icons' cuts, cannot be queued: the calls still work, and what waited for them asks again
+    lua("A.layer(1) A.layer(2) A.layer(3) B.layer(1)");
+    for (int k = 0; k < 3; ++k) {
+        bool const icons = k > 0;
+        if (k == 2) {                     // icons on pages
+            stop(a);
+            lua("return A.icon_pages(true)");
+            check(start(a).rfind("true", 0) == 0, "ex", "start with icon pages");
+        }
+        InterlockedExchange(&g_throw_site, icons ? 8 : 7);
+        std::string const r = icons ? lua("return tostring(A.layer(3, 0, 'I\t500\t420\t32\t%d\tFFFFFFFF') ~= nil)", k == 1 ? 4165 : 12345)
+                                    : lua("local h, w, hh = A.tex_load([[%s/pic.png]], 44, 44) if not h then return 'tex_load ' .. tostring(w) end "
+                                          "return tostring(A.layer(3, 0, ('Q\t%%d\t500\t420\t540\t460\t0\t0\t%%d\t%%d\tFFFFFFFF\t1'):format(h, w, hh)) ~= nil)",
+                                          g_fix.c_str());
+        char const* const what = k == 0 ? "a picture's decode" : k == 1 ? "an icon's cut" : "the cut of an icon on a page";
+        check(g_throw_site == 0, "ex", "site %d (%s) never reached", icons ? 8 : 7, what);
+        g_throw_site = 0;
+        check(r == "true", "ex", "%s that could not be queued: the call returned '%s'", what, r.c_str());
+        if (r != "true") lua("return A.layer(3, 0, 'I\t500\t420\t32\t%d\tFFFFFFFF')", k == 1 ? 4165 : 12345);
+        for (frames = 0; frames < 300; ++frames) {
+            if (!check(frame_render_thread_within("ex", 5000), "ex", "a frame after a job was not queued did not return")) return;
+            if (inked(Rect {500, 420, 532, 452}) > 0) break;
+            lua("return A.status().calls");
+            Sleep(2);
+        }
+        check(frames < 300, "ex", "%s that could not be queued never came", what);
     }
     stop(b);
     free_lib(b);
@@ -2114,12 +2322,1147 @@ void t_tl() {
     cache_empty("tl");
 }
 
+// ---- ir, cp, pg: icons off the Lua thread, the limits of one draw, icons on pages ------------------------
+
+// IDS: 2,300 items whose icons are not blank and differ from their neighbours'. GRID(from, n, size, fx, colour):
+// the I commands of IDS[from + 1 .. from + n] in rows from 20, 20. Lua globals, made once with module m.
+void icon_ids_init(Mod const& m) {
+    std::string const n = lua(
+        "if IDS then return #IDS end IDS = {} local last = '' local blank = ('\\0'):rep(4096) "
+        "for id = 4096, 20000 do if #IDS == 2300 then break end local p = %s.icon_pixels(id) "
+        "if p and p ~= blank and p ~= last then IDS[#IDS + 1] = id last = p end end "
+        "function GRID(from, n, size, fx, col) local t, per = {}, math.floor(1240 / (size + 2)) for i = 0, n - 1 do "
+        "t[#t + 1] = ('I\\t%%d\\t%%d\\t%%d\\t%%d\\t%%s\\t%%d'):format(20 + (i %% per) * (size + 2), 20 + math.floor(i / per) * (size + 2), size, "
+        "IDS[from + i + 1], col or 'FFFFFFFF', fx or 0) end return table.concat(t, '\\n') end return #IDS",
+        m.var.c_str());
+    check(n == "2300", g_test.c_str(), "test icons: %s", n.c_str());
+}
+Rect const kAll {0, 0, W, H};
+// draws on the render thread until the back buffer is `want`; the number of draws, or -1
+int frames_until(char const* tag, std::uint64_t want, int most = 400) {
+    for (int i = 1; i <= most; ++i) {
+        frame_render_thread(tag);
+        if (hash_rect(kAll) == want) return i;
+        Sleep(2);
+    }
+    return -1;
+}
+bool cuts_done(Mod const& m, int ms = 10000) {
+    for (int i = 0; i < ms / 5; ++i) {
+        if (luan("return %s.status().icons_pending", m.var.c_str()) == 0) return true;
+        Sleep(5);
+    }
+    return false;
+}
+// start(), and the atlas there: one that a module gone since held at start() is asked for again in the first frame
+void start_drawing(Mod const& m) {
+    start(m);
+    frame(g_test.c_str());
+    lua("return %s.status().calls", m.var.c_str());
+    frame(g_test.c_str());
+}
+// what the layer looks like, drawn whole in one frame on the Lua thread by m
+std::uint64_t whole(Mod const& m, char const* tag, char const* grid) {
+    std::string const r = lua("return %s.layer(1, 0, %s)", m.var.c_str(), grid);
+    check(r != "nil" && r.rfind("ERR", 0) != 0, tag, "layer: %s", r.c_str());
+    frame(tag);
+    return hash_rect(kAll);
+}
+// after FreeLibrary without stop(): DllMain may not call Direct3D, so a module's private textures stay until the
+// device goes, its pages with them
+void pages_leaked(char const* tag, int pages) {
+    ULONG const r = refs(g_dev);
+    check(r == g_dev_base + ULONG(pages), tag, "device refcount %lu after FreeLibrary with %d pages, baseline %lu", r, pages, g_dev_base);
+    g_dev_base = r;
+}
+void drop_cache(Mod const& m, char const* tag) {       // the layer goes, and every icon texture with it
+    lua("%s.layer(1)", m.var.c_str());
+    frame(tag);
+    advance(NUICACHE_GRACE_MS + 100);
+    frame(tag);
+}
+
+void t_ir() {
+    for (int pages = 0; pages < 2; ++pages) {
+        Mod a;
+        if (!load(a, "nuitest_a.dll", "A")) return;
+        if (pages) check(lua("return A.icon_pages(true)") == "true", "ir", "icon_pages(true)");
+        start_drawing(a);
+        icon_ids_init(a);
+        // 1. new icons: the Lua thread reads none and does not wait, however slow a cut is
+        InterlockedExchange(&g_icon_ms, 20);
+        lua("A.prof()");
+        DWORD const t0 = GetTickCount();
+        lua("return A.layer(1, 0, GRID(0, 100, 32))");
+        DWORD const took = GetTickCount() - t0;
+        std::string const r = lua("return A.prof().reads_worker");
+        check(r == "0" && took < 1000, "ir", "pages %d: a first layer of 100 icons read %s on the Lua thread in %lu ms (2,000 ms of cuts)", pages,
+              r.c_str(), (unsigned long)took);
+        frame_render_thread("ir");
+        InterlockedExchange(&g_icon_ms, 0);
+        check(cuts_done(a), "ir", "the cuts never ended");
+        frame_render_thread("ir");
+        std::uint64_t const ref = whole(a, "ir", "GRID(0, 100, 32)");
+        check(inked(kAll) > 20000, "ir", "pages %d: 100 icons drew %d px", pages, inked(kAll));
+        // 2. an icon asked for after three pictures is there before them
+        lua("A.layer(1)");
+        InterlockedExchange(&g_decode_ms, 400);
+        lua("for i = 1, 3 do A.tex_load([[%s\\pic.png]], 20 + i, 20 + i) end A.layer(1, 0, GRID(200, 30, 32))", g_fix.c_str());
+        check(cuts_done(a), "ir", "the cuts after the pictures never ended");
+        double const left = luan("return A.status().decodes_pending");
+        check(left >= 1, "ir", "pages %d: icons waited for every queued picture (%.0f pictures left)", pages, left);
+        InterlockedExchange(&g_decode_ms, 0);
+        // 3. stop() while an icon is cut: a short wait, and the icons still queued are not cut
+        for (int i = 0; i < 200 && luan("return A.status().decodes_pending") > 0; ++i) Sleep(10);
+        InterlockedExchange(&g_icon_ms, 600);
+        lua("A.layer(1, 0, GRID(300, 40, 32))");
+        Sleep(100);
+        DWORD const t1 = GetTickCount();
+        stop(a);
+        DWORD const stopped = GetTickCount() - t1;
+        check(stopped < 500, "ir", "pages %d: stop() waited %lu ms for an icon's cut", pages, (unsigned long)stopped);
+        InterlockedExchange(&g_icon_ms, 100);
+        for (int i = 0; i < 30 && luan("return A.prof().decode_threads") > 0; ++i) Sleep(50);
+        check(luan("return A.prof().decode_threads") == 0, "ir", "pages %d: the icons queued before stop() are still being cut", pages);
+        InterlockedExchange(&g_icon_ms, 0);
+        // 4. an icon DAT that cannot be opened: its icon is missing, and there for a later layer although the first
+        // layer still draws it; and stop() forgets the failure
+        for (int again = 0; again < 2; ++again) {
+            start_drawing(a);
+            InterlockedExchange(&g_throw_site, 21);
+            lua("A.layer(1, 0, GRID(500, 1, 32))");
+            check(g_throw_site == 0, "ir", "pages %d: no icon DAT was opened", pages);
+            frame_render_thread("ir");
+            int const none = inked(kAll);
+            std::string const first = lua("return tostring(A.icon(IDS[501]))");       // within the wait: no, and no file is opened
+            if (again) {
+                stop(a);
+                start_drawing(a);
+            } else {
+                advance(1100);
+            }
+            std::string const then = lua("return tostring(A.icon(IDS[501]))");
+            lua("A.layer(2, 0, GRID(500, 1, 32))");
+            if (!again) lua("A.layer(2)");
+            if (!again) lua("A.layer(1, 0, GRID(500, 1, 32))");
+            cuts_done(a);
+            for (int i = 0; i < 3; ++i) frame_render_thread("ir");
+            check(none == 0 && first == "false" && then == "true" && inked(kAll) > 0, "ir",
+                  "pages %d: an icon DAT that could not be opened once%s: %d px, icon() %s, then %s, %d px", pages,
+                  again ? ", then stop() and start()" : "", none, first.c_str(), then.c_str(), inked(kAll));
+            stop(a);
+        }
+        // 5. started again: right again; then FreeLibrary alone while an icon is cut
+        start_drawing(a);
+        lua("return A.layer(1, 0, GRID(0, 100, 32))");
+        check(frames_until("ir", ref) > 0, "ir", "pages %d: not drawn as before after stop() and start()", pages);
+        InterlockedExchange(&g_icon_ms, 300);
+        lua("A.layer(1, 0, GRID(400, 3, 32))");
+        Sleep(50);
+        free_lib(a);                      // the decode thread keeps it mapped; no frame before it has gone (as pd)
+        InterlockedExchange(&g_icon_ms, 0);
+        int waits = 0;
+        while (GetModuleHandleA("nuitest_a.dll") && ++waits < 200) Sleep(25);
+        check(waits < 200, "ir", "pages %d: the module never left after FreeLibrary during a cut", pages);
+        advance(NUICACHE_GRACE_MS + 100);
+        Mod b;                            // the sweep of what it shared, by the next module
+        if (!load(b, "nuitest_b.dll", "B")) return;
+        start_drawing(b);
+        stop(b);
+        free_lib(b);
+        pages_leaked("ir", pages);
+    }
+}
+
+// bk: icons scrolled past while nothing is drawn (a minimised game): their cuts are given up, and not kept for a draw
+// that does not come
+void t_bk() {
+    for (int pages = 0; pages < 2; ++pages) {
+        Mod a;
+        if (!load(a, "nuitest_a.dll", "A")) return;
+        if (pages) lua("return A.icon_pages(true)");
+        start_drawing(a);
+        icon_ids_init(a);
+        lua("BK = {GRID(0, 200, 32), GRID(200, 200, 32)} return 1");
+        auto const calls = [&](int n) {
+            for (int i = 0; i < n; ++i) {
+                lua("return A.layer(1, 0, BK[%d])", 1 + i % 2);
+                cuts_done(a);
+            }
+        };
+        calls(10);
+        double const before = double(private_usage());
+        calls(100);                       // 80 MB of icons
+        double const mb = (double(private_usage()) - before) / 1048576;
+        std::printf("  pages %d: 100 layers of 200 icons without a draw: %+.1f MB\n", pages, mb);
+        check(mb < 12, "bk", "pages %d: 100 layers without a draw kept %.1f MB", pages, mb);
+        frame_render_thread("bk");
+        check(frames_until("bk", whole(a, "bk", "BK[2]")) > 0, "bk", "pages %d: not drawn as sent anew after that", pages);
+        stop(a);
+        free_lib(a);
+    }
+}
+
+// ss: a scroll step at a fractional scale against the same step at scale 1, on pages of outlined rows and text. The
+// quickest of many steps, taken in turn, so that a busy machine slows both alike.
+void t_ss() {
+    Mod a;
+    if (!load(a, "nuitest_a.dll", "A")) return;
+    start_drawing(a);
+    lua("function SSR(x0, y0, x1, y1, c) return table.concat({'R', x0, y0, x1, y1, c}, '\\t') end "
+        "function SSP(rows, cols, chars, boxes) local t = {} for r = 0, rows - 1 do for c = 0, cols - 1 do "
+        "local w, x, y = math.floor(1200 / cols) - 4, 20 + c * math.floor(1200 / cols), 20 + r * 20 "
+        "if boxes then t[#t + 1] = SSR(x, y, x + w, y + 18, '203060FF') t[#t + 1] = SSR(x, y, x + w, y + 1, 'FF0000FF') "
+        "t[#t + 1] = SSR(x, y + 17, x + w, y + 18, 'FF0000FF') t[#t + 1] = SSR(x, y, x + 1, y + 18, 'FF0000FF') "
+        "t[#t + 1] = SSR(x + w - 1, y, x + w, y + 18, 'FF0000FF') elseif r %% 2 == 0 then t[#t + 1] = SSR(x, y, x + w, y + 18, '203060FF') end "
+        "t[#t + 1] = ('T\\t%%d\\t%%d\\tFFFFFFFF\\t%%s'):format(x + 3, y + 1, ('abcdefgh'):rep(8):sub(1, chars)) end end return table.concat(t, '\\n') end return 1");
+    struct Page { char const* what; int rows, cols, chars, boxes; };
+    Page const pages[] = {{"a window, mostly text", 25, 1, 58, 0}, {"4 columns of boxes", 20, 4, 30, 1}, {"8 columns of boxes", 45, 8, 12, 1}, {"20 columns of boxes", 45, 20, 5, 1}};
+    double const scales[] = {1.0, 1.1, 1.25, 1.5};
+    for (Page const& p : pages) {
+        std::string const r = lua("return A.layer(1, 0, SSP(%d, %d, %d, %s))", p.rows + 20, p.cols, p.chars, p.boxes ? "true" : "false");
+        if (!check(r != "nil" && r.rfind("ERR", 0) != 0, "ss", "%s: %s", p.what, r.c_str())) return;
+        double best[4], sum[4] = {}, quads = 0;
+        int const steps = 24;
+        for (double& b : best) b = 1e9;
+        for (int i = 0; i < steps; ++i)
+            for (int k = 0; k < 4; ++k) {
+                lua("A.screen(%d, %d, false, %g) return A.layer_pos(1, 0, %d, 0, %d, 1280, %d)", W, H, scales[k], -(i + 1) * 3, (i + 1) * 3, (i + 1) * 3 + p.rows * 20);
+                frame("ss");
+                double const us = luan("return A.status().last_us");
+                best[k] = std::min(best[k], us);
+                sum[k] += us;
+                if (!k) quads = luan("return A.status().quads");
+            }
+        std::printf("  %-22s %5.0f quads, a step's draw, quickest / mean us:", p.what, quads);
+        for (int k = 0; k < 4; ++k) std::printf("  %.2f: %.0f / %.0f", scales[k], best[k], sum[k] / steps);
+        std::printf("\n");
+        for (int k = 1; k < 4; ++k)
+            check(best[k] < best[0] * 7, "ss", "%s, %.0f quads: a scroll step at scale %.2f costs %.1f times one at scale 1", p.what, quads, scales[k], best[k] / best[0]);
+    }
+    lua("return A.screen(%d, %d, false, 1)", W, H);
+    stop(a);
+    free_lib(a);
+}
+
+void t_cp() {
+    Mod a, b;
+    if (!load(a, "nuitest_a.dll", "A") || !load(b, "nuitest_b.dll", "B")) return;
+    start_drawing(a);
+    start_drawing(b);
+    icon_ids_init(a);
+    // 1. 100 new icons: at most 16 textures a draw, and all of them in the end
+    std::uint64_t const ref = whole(a, "cp", "GRID(0, 100, 32)");
+    check(luan("return A.prof().capped") == 0, "cp", "a draw on the Lua thread was limited");
+    drop_cache(a, "cp");
+    lua("A.layer(1, 0, GRID(0, 100, 32))");
+    check(cuts_done(a), "cp", "the cuts never ended");
+    lua("A.prof()");
+    int draws = 0, most = 0, capped = 0;
+    bool right = false;
+    while (!right && draws < 200) {
+        frame_render_thread("cp");
+        ++draws;
+        int const made = int(luan("CP = A.prof() return CP.uploads"));
+        most = std::max(most, made);
+        capped += int(luan("return CP.capped"));
+        right = hash_rect(kAll) == ref;
+    }
+    check(right && most <= 16 && most > 0 && capped > 0, "cp", "100 new icons: %d textures in one draw (16), %d draws, %d of them limited, complete %d",
+          most, draws, capped, right);
+    // 2. the same icons in another module: found in the cache, so all of them in its first draw
+    lua("A.layer(1) B.layer(1, 0, GRID(0, 100, 32))");
+    check(cuts_done(b), "cp", "b's cuts never ended");
+    frame_render_thread("cp");
+    check(hash_rect(kAll) == ref, "cp", "icons another module made were held back by the limits");
+    drop_cache(b, "cp");
+    stop(b);
+    // 3. a picture over the byte limit
+    std::string const h = lua("local h, w, hh = A.tex_load([[%s]], 1100, 1100) CPH = h return w * hh * 4", g_big.c_str());
+    check(std::atof(h.c_str()) > 4 * 1024 * 1024, "cp", "the big picture: %s bytes", h.c_str());
+    lua("A.layer(1, 0, ('Q\t%%d\t0\t0\t64\t64\t0\t0\t64\t64\tFFFFFFFF\t0'):format(CPH))");
+    for (int i = 0; i < 2000 && luan("return A.status().decodes_pending") > 0; ++i) Sleep(5);
+    for (int i = 0; i < 5; ++i) frame_render_thread("cp");
+    check(inked(Rect {0, 0, 64, 64}) > 0, "cp", "a picture over the byte limit never appears");
+    lua("A.layer(1) A.tex_free(CPH)");
+    // 4. a frame on the Lua thread (an offline harness) is complete, new icons included
+    lua("A.prof()");
+    whole(a, "cp", "GRID(500, 300, 32)");
+    std::string const made = lua("local p = A.prof() return p.uploads .. ' ' .. p.capped");
+    check(made == "300 0", "cp", "300 new icons in one frame on the Lua thread: textures, limited draws: %s", made.c_str());
+    stop(a);
+    // 5. icons on pages: at most 64 put in a draw
+    lua("A.icon_pages(true)");
+    start_drawing(a);
+    std::uint64_t const pref = whole(a, "cp", "GRID(0, 300, 32)");
+    stop(a);
+    start_drawing(a);
+    lua("A.layer(1, 0, GRID(0, 300, 32))");
+    check(cuts_done(a), "cp", "the cuts for the pages never ended");
+    lua("A.prof()");
+    most = draws = 0;
+    for (right = false; !right && draws < 200; ++draws) {
+        frame_render_thread("cp");
+        most = std::max(most, int(luan("return A.prof().cell_fills")));
+        right = hash_rect(kAll) == pref;
+    }
+    check(right && most <= 64 && draws >= 5, "cp", "300 icons on pages: %d put in one draw (64), %d draws, complete %d", most, draws, right);
+    // 6. a new device under an addon that makes no call: the render thread cuts the icons itself, for as long as a draw
+    //    may take (here each cut takes longer, so one a draw), until all are back
+    lua("return A.layer(1, 0, GRID(0, 100, 32))");
+    cuts_done(a);
+    for (int i = 0; i < 5; ++i) frame_render_thread("cp");
+    frame("cp");
+    std::uint64_t const before = hash_rect(kAll);
+    IDirect3DDevice8* const old = g_dev;
+    g_dev = make_device();
+    if (check(g_dev != nullptr, "cp", "no second device")) {
+        for (int k = 0; k < 2; ++k) {     // a second without an answer: the atlas is read here; then the icons are asked for
+            for (int i = 0; i < 3; ++i) frame_render_thread("cp");
+            advance(1500);
+        }
+        InterlockedExchange(&g_icon_ms, 5);
+        draws = frames_until("cp", before, 300);
+        InterlockedExchange(&g_icon_ms, 0);
+        std::printf("  a new device, the addon idle: 100 icons back in %d draws\n", draws);
+        check(draws > 0, "cp", "a new device under an idle addon: its icons never came back");
+        check(draws < 0 || draws >= 50, "cp", "a new device under an idle addon: 100 slow cuts in %d draws", draws);
+        lua("return A.layer(1)");
+        stop(a);
+        g_dev->Release();
+    }
+    g_dev = old;
+    stop(a);
+    free_lib(b);
+    free_lib(a);
+    advance(NUICACHE_GRACE_MS + 100);
+    cache_empty("cp");
+}
+
+void t_pg() {
+    Mod a, b;
+    if (!load(a, "nuitest_a.dll", "A") || !load(b, "nuitest_b.dll", "B")) return;
+    // 1. the switch
+    check(lua("return tostring(A.icon_pages(true)) .. tostring(A.icon_pages(true))") == "truetrue", "pg", "icon_pages before start()");
+    start_drawing(a);
+    start_drawing(b);
+    icon_ids_init(a);
+    check(lua("return tostring(A.status().icon_pages) .. tostring(B.status().icon_pages)") == "truefalse", "pg", "status().icon_pages");
+    lua("B.layer(1, 0, 'T\t10\t10\tFFFFFFFF\tx')");
+    std::string const late = lua("local ok, why = B.icon_pages(true) return tostring(ok) .. ' ' .. tostring(why)");
+    check(late.rfind("nil icon_pages", 0) == 0 && lua("return B.icon_pages(false)") == "true", "pg", "icon_pages with a layer: %s", late.c_str());
+    lua("B.layer(1)");
+
+    // 2. the same frames as one texture per icon
+    struct Look { char const* name; char const* grid; double scale; bool clip; };
+    Look const looks[] = {{"620 at 32 px", "GRID(0, 620, 32)", 1, false},      {"24 px", "GRID(0, 200, 24)", 1, false},
+                          {"40 px", "GRID(0, 200, 40)", 1, false},             {"grey", "GRID(0, 200, 32, 2)", 1, false},
+                          {"grey 24 px", "GRID(0, 200, 24, 2)", 1, false},     {"tinted", "GRID(0, 200, 32, 0, 'FF80407F')", 1, false},
+                          {"clipped", "GRID(0, 200, 32)", 1, true},            {"clipped 24 px", "GRID(0, 200, 24)", 1, true},
+                          {"scale 2", "GRID(0, 100, 32)", 2, false},           {"scale 1.5", "GRID(0, 100, 32)", 1.5, false},
+                          {"24 px at scale 1.5", "GRID(0, 100, 24)", 1.5, false}};
+    char const* const both[2] = {"A", "B"};
+    for (Look const& k : looks) {
+        std::vector<std::uint32_t> px[2];
+        double batches[2] = {0, 0};
+        for (int m = 0; m < 2; ++m) {
+            lua("%s.screen(%d, %d, false, %g) %s.layer_pos(1, 0, 0%s)", both[m], W, H, k.scale, both[m], k.clip ? ", 33, 41, 611, 90" : "");
+            std::string const r = lua("return %s.layer(1, 0, %s)", both[m], k.grid);
+            check(r != "nil" && r.rfind("ERR", 0) != 0, "pg", "%s: layer: %s", k.name, r.c_str());
+            lua("%s.layer_pos(1, 0, 0%s)", both[m], k.clip ? ", 33, 41, 611, 90" : "");
+            frame("pg");
+            Back bb;
+            for (int y = 0; bb.ok && y < H; ++y) px[m].insert(px[m].end(), bb.row(y), bb.row(y) + W);
+            batches[m] = luan("return %s.status().batches", both[m]);
+            int held = 0;
+            for (int i : entries(cache_map(1), NC_ITEM_ICON)) held += (nc_detail::entries(cache_map(1))[i].holders & bit(a)) != 0;
+            check(held == 0, "pg", "%s: icons on pages hold %d entries of the shared cache", k.name, held);
+            lua("%s.layer(1)", both[m]);
+        }
+        int off = 0, worst = 0, ink = 0;
+        for (std::size_t i = 0; i < px[0].size() && i < px[1].size(); ++i) {
+            int const d = chan_diff(px[0][i] & 0xFFFFFFu, px[1][i] & 0xFFFFFFu);
+            off += d != 0;
+            worst = std::max(worst, d);
+            ink += (px[1][i] & 0xFFFFFFu) != BG;
+        }
+        std::printf("  %-20s %d px drawn, %d differ (by at most %d), batches %.0f with pages, %.0f without\n", k.name, ink, off, worst, batches[0], batches[1]);
+        check(ink > 5000 && off == 0, "pg", "%s: %d px of %d differ from one texture per icon, by at most %d", k.name, off, ink, worst);
+        if (&k == looks) check(batches[0] == 3, "pg", "620 icons on pages: %.0f batches (3)", batches[0]);
+    }
+    lua("A.screen(%d, %d, false, 1) B.screen(%d, %d, false, 1)", W, H, W, H);
+
+    // 2b. scrolled under a clip that cuts icons on every side: the steps run the commands in the clip only and draw
+    // what the same text sent anew draws, with the icons on pages and with one texture each
+    std::uint64_t px2[2][20];
+    for (int m = 0; m < 2; ++m) {
+        whole(m ? b : a, "pg", "GRID(0, 620, 32)");
+        int wrong = 0, ran = 0;
+        for (int k = 0; k < 20; ++k) {
+            int const s = k * 53 % 400, x = 33 + k * 7;
+            lua("%s.prof() return %s.layer_pos(1, %d, %d, %d, %d, %d, %d)", both[m], both[m], 5 - k, 60 - s, x, s + 11, x + 300, s + 111);
+            if (k) ran = std::max(ran, int(luan("return %s.prof().cmds", both[m])));
+            frame("pg");
+            px2[m][k] = hash_rect(kAll);
+        }
+        for (int k = 0; k < 20; ++k) {
+            int const s = k * 53 % 400, x = 33 + k * 7;
+            lua("%s.layer_pos(1, %d, %d, %d, %d, %d, %d) return %s.layer(1, 0, GRID(0, 620, 32))", both[m], 5 - k, 60 - s, x, s + 11, x + 300, s + 111,
+                both[m]);
+            frame("pg");
+            wrong += hash_rect(kAll) != px2[m][k];
+        }
+        check(wrong == 0, "pg", "%s: %d of 20 scrolled grids differ from the same ones sent anew", m ? "one texture each" : "pages", wrong);
+        check(ran >= 20 && ran <= 60, "pg", "%s: a step ran %d of 620 icons (20-60 are in the clip)", m ? "one texture each" : "pages", ran);
+        lua("%s.layer(1) return %s.layer_pos(1, 0, 0)", both[m], both[m]);
+    }
+    check(std::equal(px2[0], px2[0] + 20, px2[1]), "pg", "scrolled: icons on pages differ from one texture each");
+
+    // 3. a cell given to another icon never shows the former one: its cut is held back while frames are drawn
+    std::uint64_t const ref = whole(b, "pg", "GRID(900, 225, 32)");
+    lua("B.layer(1)");
+    for (int i = 0; i < 4; ++i) whole(a, "pg", i == 0 ? "GRID(0, 225, 32)" : i == 1 ? "GRID(225, 225, 32)" : i == 2 ? "GRID(450, 225, 32)" : "GRID(675, 225, 32)");
+    int const full = int(luan("return A.status().pages"));
+    InterlockedExchange(&g_icon_ms, 400);
+    lua("A.layer(1, 0, GRID(900, 225, 32))");
+    int seen = 0;
+    for (int i = 0; i < 3; ++i) { frame_render_thread("pg"); seen = std::max(seen, inked(kAll)); }
+    check(seen <= 32 * 32 * 3, "pg", "cells given to other icons still show %d px of the former ones", seen);
+    InterlockedExchange(&g_icon_ms, 0);
+    check(frames_until("pg", ref) > 0, "pg", "icons in reused cells never look right");
+    check(luan("return A.status().pages") <= full + 1, "pg", "pages %s after reuse, %d before", lua("return A.status().pages").c_str(), full);
+
+    lua("A.wintype(3) A.wintype(6)");                          // every layer is built again, on the same cells
+    frame("pg");
+    check(hash_rect(kAll) == ref, "pg", "not the same after wintype()");
+
+    // 3b. scrolled as fast as it goes while the render thread draws: right when it stops, and stop() in between
+    for (int round = 0; round < 2; ++round) {
+        InterlockedExchange(&g_rt_run, 1);
+        HANDLE th = CreateThread(nullptr, 0, &rt_frames_main, nullptr, 0, nullptr);
+        for (int i = 0; i < 300; ++i) {
+            lua("return A.layer(1, 0, GRID(%d, 225, 32))", i * 37 % 1900);
+            if (i % 10 == 0) Sleep(1);
+        }
+        if (round == 0) stop(a);
+        InterlockedExchange(&g_rt_run, 0);
+        if (th) { WaitForSingleObject(th, 30000); CloseHandle(th); }
+        if (round == 0) start_drawing(a);
+        lua("return A.layer(1, 0, GRID(900, 225, 32))");
+        check(frames_until("pg", ref) > 0, "pg", "round %d: not right after scrolling during draws", round);
+        check(luan("return A.status().native_errors") == 0, "pg", "round %d: native errors", round);
+    }
+
+    // 4. more icons than cells: the rest are drawn one texture each, and another layer takes no drawn cell
+    lua("A.layer(1)");
+    std::uint64_t const many = whole(b, "pg", "GRID(0, 1900, 16)");
+    lua("B.layer(1)");
+    check(whole(a, "pg", "GRID(0, 1900, 16)") == many, "pg", "1,900 icons: not as one texture each");
+    std::string const st = lua("local s = A.status() return s.pages .. ' ' .. s.page_icons");
+    check(st == "8 1800", "pg", "1,900 icons: pages, icons on them: %s (8 1800)", st.c_str());
+    lua("A.layer(2, 1, GRID(2000, 100, 16))");
+    frame("pg");
+    lua("A.layer(2)");
+    frame("pg");
+    check(hash_rect(kAll) == many, "pg", "a second layer took cells the first one draws");
+
+    // 5. nothing drawn from them for 10 s: the pages go
+    drop_cache(a, "pg");
+    advance(10000);
+    frame("pg");
+    frame("pg");
+    check(luan("return A.status().pages") == 0, "pg", "%s pages left with nothing drawn", lua("return A.status().pages").c_str());
+    check(whole(a, "pg", "GRID(900, 225, 32)") == ref, "pg", "not right after the pages went and came back");
+
+    // 6. a new device: the icons are cut again; with no call into the module, by the render thread after a second
+    IDirect3DDevice8* const d1 = g_dev;
+    IDirect3DDevice8* const d2 = make_device();
+    if (check(d2 != nullptr, "pg", "second device")) {
+        ULONG const base = refs(d2);
+        for (int mode = 0; mode < 2; ++mode) {
+            g_dev = mode == 0 ? d2 : d1;
+            lua("A.prof()");
+            frame_render_thread("pg");
+            check(inked(kAll) == 0, "pg", "mode %d: icons on a new device before they were cut again", mode);
+            if (mode == 0) lua("return A.status().calls");
+            else advance(1100);
+            check(frames_until("pg", ref) > 0, "pg", "mode %d: not drawn again on a new device", mode);
+            double const reads = luan("return A.prof().reads_render");
+            check((mode == 0) == (reads == 0), "pg", "mode %d: %.0f icons read on the render thread", mode, reads);
+        }
+        frame("pg");
+        check(refs(d2) == base, "pg", "the old device's refcount %lu, baseline %lu", refs(d2), base);
+        d2->Release();
+    }
+
+    // 7. a cut that fails: that icon is not drawn, the others are; shown again, it is cut again
+    drop_cache(a, "pg");
+    std::uint64_t const ten = whole(a, "pg", "GRID(1200, 10, 32)");
+    stop(a);
+    start_drawing(a);
+    lua("A.prof()");
+    InterlockedExchange(&g_throw_site, 6);
+    std::uint64_t const nine = whole(a, "pg", "GRID(1200, 10, 32)");
+    check(g_throw_site == 0 && luan("return A.prof().icons_failed") == 1, "pg", "icons_failed after one failed cut");
+    check(nine != ten && inked(kAll) > 2000, "pg", "a failed cut: %d px drawn", inked(kAll));
+    lua("A.layer(1)");
+    check(whole(a, "pg", "GRID(1200, 10, 32)") == ten, "pg", "an icon whose cut failed once is never drawn again");
+
+    // 8. stop(), and FreeLibrary alone, leave no texture; beside a module without pages, whichever came first
+    stop(a);
+    stop(b);
+    free_lib(a);
+    free_lib(b);
+    advance(NUICACHE_GRACE_MS + 100);
+    cache_empty("pg");
+    for (int order = 0; order < 2; ++order) {
+        Mod m[2];
+        for (int i = 0; i < 2; ++i) {
+            int const w = order ? 1 - i : i;                   // w 0: the module with pages
+            if (!load(m[w], w ? "nuitest_b.dll" : "nuitest_a.dll", both[w])) return;
+            if (w == 0) lua("A.icon_pages(true)");
+            start_drawing(m[w]);
+        }
+        lua("A.layer(1, 0, GRID(0, 60, 32)) B.layer(1, 1, GRID(0, 60, 32))");
+        frame("pg");
+        std::vector<int> const e = entries(cache_map(1), NC_ITEM_ICON);
+        bool alone = e.size() == 60;
+        for (int i : e) alone = alone && nc_detail::entries(cache_map(1))[i].holders == bit(m[1]);
+        check(alone, "pg", "order %d: %d shared icons (60, held by the module without pages alone)", order, int(e.size()));
+        lua("A.layer(1)");
+        frame("pg");
+        std::uint64_t const plain = hash_rect(kAll);
+        lua("B.layer(1)");
+        check(whole(m[0], "pg", "GRID(0, 60, 32)") == plain, "pg", "order %d: the two modules draw different icons", order);
+        lua("B.layer(1, 0, 'I\t900\t900\t32\t4165\tFFFFFFFF')");
+        frame("pg");
+        free_lib(m[0]);                                        // no stop(): its textures go with DllMain's detach
+        frame("pg");
+        check(inked(Rect {0, 0, 800, 800}) == 0 && inked(Rect {900, 900, 932, 932}) > 0, "pg", "order %d: after FreeLibrary of the module with pages", order);
+        stop(m[1]);
+        free_lib(m[1]);
+        advance(NUICACHE_GRACE_MS + 100);
+        pages_leaked("pg", 1);
+        cache_empty("pg");
+    }
+}
+
+// ---- sc: fractional scales ---------------------------------------------------------------------------
+
+// Where a pixel centre falls on a texel edge the rasteriser may take either texel, triangle by triangle: lines
+// in the window art and texels of the piece beside it in the atlas. Every texel must be the one after the edge.
+void t_sc() {
+    Mod a;
+    if (!load(a, "nuitest_a.dll", "A")) return;
+    start(a);
+    struct Place { double s, x, y; int w, h; };
+    // whole-unit places as a consumer sends them; 83, 85 at 1.1 put rule and body tiles on pixel centres
+    Place const places[] = {{0.7, 241, 84, 1148, 638}, {0.75, 60, 60, 700, 560}, {0.9, 58, 125, 497, 524}, {0.9, 149, 93, 986, 458},
+                            {1.1, 83, 85, 363, 365}, {1.1, 62, 63, 679, 590}, {1.25, 60, 60, 560, 448}, {1.33, 60, 60, 526, 421},
+                            {1.5, 60, 60, 467, 373}, {1.75, 60, 60, 400, 320}, {1.1, 60.5, 60.25, 600, 500}};
+    double const nudge = 1.0 / 64;                          // px, the renderer's (d3d8_backend.cpp)
+    // 1. the window: a row's pixels on the same texel column (the art repeats every 128) are the same colour
+    int total = 0;
+    for (int t = 1; t <= 8; ++t) {
+        lua("A.wintype(%d)", t);
+        int bad = 0, worst = 0, at_x = 0, at_y = 0;
+        double at_s = 0;
+        for (Place const& p : places) {
+            lua("A.screen(%d, %d, false, %.9g) return A.layer(1, 0, 'W\\t%g\\t%g\\t%d\\t%d\\t')", W, H, p.s, p.x, p.y, p.w, p.h);
+            frame("sc");
+            Back b;
+            if (!check(b.ok, "sc", "no back buffer")) return;
+            int const x0 = int(std::ceil((p.x + 25) * p.s)), x1 = std::min(W, int((p.x + p.w - 25) * p.s));
+            int const y0 = int(p.y * p.s), y1 = std::min(H, int((p.y + p.h) * p.s));
+            for (int y = y0; y < y1; ++y) {
+                std::uint32_t const* row = b.row(y);
+                // the body from the window's left edge, the rules (32 px pieces) from 24 further in: 8 mod 32
+                std::uint32_t seen[128];
+                bool have[128] = {};
+                for (int x = x0; x < x1; ++x) {
+                    int const u = int(std::floor((x + 0.5 + nudge) / p.s - p.x)) % 128;
+                    if (!have[u]) { have[u] = true; seen[u] = row[x]; continue; }
+                    int const d = chan_diff(seen[u], row[x]);
+                    if (d <= 2) continue;
+                    if (d > worst) { worst = d; at_x = x; at_y = y; at_s = p.s; }
+                    ++bad;
+                }
+            }
+        }
+        total += bad;
+        check(bad == 0, "sc", "window type %d: %d px off their texel column, worst by %d at %d,%d at scale %g", t, bad, worst, at_x,
+              at_y, at_s);
+    }
+    // 2. quads side by side from the middle of a picture: every pixel is the texel under it, none from outside the piece
+    std::string const hs = lua("TSC = A.tex_load([[%s\\pic.png]], 64, 64) return TSC", g_fix.c_str());
+    int const pu = 16, pv = 8, n = 24;                      // the piece: n x n texels at pu, pv
+    int off = 0, seen_px = 0;
+    for (double s : {0.7, 0.75, 0.9, 1.1, 1.25, 1.33, 1.5, 1.75, 2.0}) {
+        int const ox = 61, oy = 63, nq = 8;
+        lua("A.screen(%d, %d, false, %.9g) local t = {} for j = 0, %d do for i = 0, %d do local x, y = %d + i * %d, %d + j * %d "
+            "t[#t + 1] = table.concat({'Q', TSC, x, y, x + %d, y + %d, %d, %d, %d, %d, 'FFFFFFFF', 0}, '\\t') end end "
+            "return A.layer(1, 0, table.concat(t, '\\n'))",
+            W, H, s, nq - 1, nq - 1, ox, n, oy, n, n, n, pu, pv, pu + n, pv + n);
+        frame("sc");
+        int w = 0, h = 0;
+        std::vector<std::uint32_t> px;
+        for (int i : entries(cache_map(1), NC_PICTURE)) px = tex_pixels(nc_detail::entries(cache_map(1))[i].obj, w, h);
+        if (!check(w >= pu + n && h >= pv + n, "sc", "picture %s: %d x %d", hs.c_str(), w, h)) break;
+        Back b;
+        for (int y = int(std::ceil(oy * s)) + 1; y < int((oy + nq * n) * s) - 1; ++y)
+            for (int x = int(std::ceil(ox * s)) + 1; x < int((ox + nq * n) * s) - 1; ++x) {
+                int const u = int(std::floor((x + 0.5 + nudge) / s - ox)) % n, v = int(std::floor((y + 0.5 + nudge) / s - oy)) % n;
+                ++seen_px;
+                off += chan_diff(b.row(y)[x] & 0xFFFFFFu, colour_expect(px[std::size_t(pv + v) * w + pu + u])) > 2;
+            }
+    }
+    check(off == 0, "sc", "picture tiles: %d of %d px are not the texel under them", off, seen_px);
+    std::printf("  windows: %d px off; picture tiles: %d of %d px off\n", total, off, seen_px);
+    // 3. a whole scale moves nothing: the quads at scale s are the pixels of the same quads, s times larger, at scale 1,
+    // whatever their place and size (between pixels, shrunk and stretched: samples that fall on a texel edge)
+    lua("function WHOLE(k) local t = {} for j = 0, 3 do for i = 0, 7 do local w, h = 24 * (0.5 + i * 0.25), 24 * (0.75 + j * 0.25) "
+        "local x, y = 10 + i * 60 + i * 0.125, 10 + j * 48 + j * 0.25 "
+        "t[#t + 1] = table.concat({'Q', TSC, x * k, y * k, (x + w) * k, (y + h) * k, 16, 8, 40, 32, 'FFFFFFFF', 0}, '\\t') end end "
+        "return table.concat(t, '\\n') end");
+    for (int ss = 0; ss < 2; ++ss)                          // from screen()'s f, and from a target larger than the window
+        for (int k : {2, 3, 4}) {
+            if (ss && (W % k || H % k)) continue;           // no whole scale
+            lua("A.screen(%d, %d, false, 1) return A.layer(1, 0, WHOLE(%d))", W, H, k);
+            frame("sc");
+            std::vector<std::uint32_t> const want = grab();
+            if (ss) lua("A.screen(%d, %d, true, 1) return A.layer(1, 0, WHOLE(1))", W / k, H / k);
+            else lua("A.screen(%d, %d, false, %d) return A.layer(1, 0, WHOLE(1))", W, H, k);
+            frame("sc");
+            std::vector<std::uint32_t> const got = grab();
+            int differ = 0, inked_px = 0;
+            for (std::size_t i = 0; i < want.size() && i < got.size(); ++i) { differ += got[i] != want[i]; inked_px += want[i] != BG; }
+            check(got.size() == want.size() && differ == 0 && inked_px > 10000, "sc", "pictures at the whole scale %d%s: %d px moved (%d drawn)", k,
+                  ss ? " (supersampled)" : "", differ, inked_px);
+        }
+    lua("A.screen(%d, %d, false, 1) A.wintype(6)", W, H);
+    stop(a);
+    free_lib(a);
+    cache_empty("sc");
+}
+
+// ---- od: draw order among modules --------------------------------------------------------------------
+
+void t_od() {
+    Mod a, b;
+    if (!load(a, "nuitest_a.dll", "A") || !load(b, "nuitest_b.dll", "B")) return;
+    std::uint32_t const red = 0xFF0000, blue = 0x0000FF;
+    auto fill = [](Mod const& m, char const* rgba) {
+        lua("return %s.layer(1, 0, 'R\\t100\\t100\\t200\\t200\\t%s')", m.var.c_str(), rgba);
+    };
+    auto top = [](std::uint32_t want, char const* what) {
+        frame("od");
+        check(pixel(150, 150) == want, "od", "%s: the pixel is %06lx, want %06lx", what, (unsigned long)pixel(150, 150), (unsigned long)want);
+    };
+    check(lua("return A.order()") == "0", "od", "order() starts at %s, want 0", lua("return A.order()").c_str());
+    check(lua("return A.order(5)") == "5", "od", "order(5) before start returned %s", lua("return A.order()").c_str());
+    start(a);
+    start(b);
+    lua("A.screen(%d, %d) B.screen(%d, %d)", W, H, W, H);
+    fill(a, "FF0000FF");
+    fill(b, "0000FFFF");
+    top(red, "a at 5 (set before start) over b at 0");
+    lua("return B.order(6)");
+    top(blue, "b to 6 while running");
+    lua("return B.order(-1)");
+    top(red, "b to -1");
+    lua("A.order(-1)");
+    top(luan("return A.status().slot") < luan("return B.status().slot") ? blue : red, "equal orders: by slot");
+    lua("A.order(7)");
+    stop(a);
+    check(lua("return A.order()") == "7", "od", "stopped: order() is %s, want 7", lua("return A.order()").c_str());
+    top(blue, "a stopped");
+    start(a);
+    lua("A.screen(%d, %d)", W, H);
+    fill(a, "FF0000FF");
+    top(red, "a started again, still at 7");
+    for (char const* bad : {"'9'", "1.5", "1000001", "-1000001", "0/0", "1/0", "nil", "{}"})
+        check(lua("local v, why = A.order(%s) return tostring(v) .. ' ' .. type(why)", bad) == "nil string" && lua("return A.order()") == "7",
+              "od", "order(%s) was taken: now %s", bad, lua("return A.order()").c_str());
+    stop(a);
+    stop(b);
+    free_lib(a);
+    free_lib(b);
+}
+
+// ---- mo: the limits of screen()'s f, and mouse() ---------------------------------------------------------
+
+// the box of everything drawn on the back buffer
+Rect ink_box() {
+    Back b;
+    Rect r {W, H, 0, 0};
+    for (int y = 0; b.ok && y < H; ++y) {
+        std::uint32_t const* row = b.row(y);
+        for (int x = 0; x < W; ++x) {
+            if ((row[x] & 0xFFFFFFu) == BG) continue;
+            r = Rect {std::min(r.x0, x), std::min(r.y0, y), std::max(r.x1, x + 1), std::max(r.y1, y + 1)};
+        }
+    }
+    return r;
+}
+
+void t_mo() {
+    Mod a;
+    if (!load(a, "nuitest_a.dll", "A")) return;
+    start(a);
+    lua("return A.layer(1, 0, 'R\\t60\\t40\\t80\\t55\\tFF0000FF')");
+    // 1. f outside its limits is the nearest one, on the screen and in what screen() returns
+    struct F { char const* f; double want; };
+    for (F const& c : {F {", false, 1.5", 1.5}, F {", false, 0.25", 0.25}, F {", false, 4", 4}, F {", false, 4.2", 4}, F {", false, 1e300", 4},
+                       F {", false, 0.2", 0.25}, F {", false, 0", 0.25}, F {", false, -3", 0.25}, F {", false, nil", 1}, F {", false", 1},
+                       F {"", 1}, F {", false, 2", 2}}) {
+        char want[40];
+        std::snprintf(want, sizeof(want), "true %.14g", c.want);
+        std::string const got = lua("local ok, f = A.screen(%d, %d%s) return tostring(ok) .. ' ' .. tostring(f)", W, H, c.f);
+        frame("mo");
+        Rect const r = ink_box();
+        check(got == want, "mo", "screen(w, h%s) returned %s, want %s", c.f, got.c_str(), want);
+        check(r.x0 == int(60 * c.want) && r.x1 == int(80 * c.want), "mo", "screen(w, h%s): a quad from 60 to 80 drawn from %d to %d, want f = %g",
+              c.f, r.x0, r.x1, c.want);
+    }
+    // 2. what is no finite number is refused and changes nothing (f is 2 now)
+    for (char const* bad : {"0/0", "1/0", "-1/0", "'3'", "{}", "true", "1, 0", "1, -5", "1, 0/0", "1, 1/0", "1, '800'"}) {
+        std::string const got = lua("local v, why = A.screen(%d, %d, true, %s) return tostring(v) .. ' ' .. type(why) .. ' ' .. A.status().view_f .. ' ' "
+                                    ".. tostring(A.status().scale_auto)", W / 2, H / 2, bad);
+        check(got == "nil string 2 false", "mo", "screen(w, h, true, %s) was taken: %s", bad, got.c_str());
+    }
+    // 3. mouse(): a click on the drawn quad, as Windower reports it, is a click on the quad in the layer's units
+    std::string const none = lua("A.screen(%d, %d, false, 2) local x, why = A.mouse(10, 10) return tostring(x) .. ' ' .. type(why)", W, H);
+    check(none == "nil string", "mo", "mouse() without ui_w: %s, want a refusal", none.c_str());
+    struct S { double ui, f; int ratio; };       // the player's UI scale, f, back buffer px to a window px (supersampling)
+    for (S const& s : {S {1, 1, 1}, S {2, 2, 1}, S {2, 1, 1}, S {1.5, 2.25, 1}, S {1.25, 0.5, 2}, S {3, 1.5, 2}}) {
+        int const w = W / s.ratio, h = H / s.ratio;
+        double const ui_w = std::floor(w / s.ui);
+        lua("A.screen(%d, %d, true, %.17g, %.17g)", w, h, s.f, ui_w);
+        frame("mo");
+        Rect const r = ink_box();
+        if (!check(r.x1 > r.x0, "mo", "the quad is not on the screen at f %g", s.f)) continue;
+        // px of the back buffer -> of the window -> of the game's UI, which is what the event carries
+        double const k = 1.0 / s.ratio * ui_w / w;
+        double const mx = (r.x0 + r.x1) / 2.0 * k, my = (r.y0 + r.y1) / 2.0 * k;
+        double const x = luan("return (A.mouse(%.17g, %.17g))", mx, my), y = luan("return (select(2, A.mouse(%.17g, %.17g)))", mx, my);
+        check(std::fabs(x - 70) < 1.5 && std::fabs(y - 47.5) < 1.5, "mo",
+              "UI scale %g, f %g, %dx: a click on the middle of the quad (70, 47.5) came out at (%.2f, %.2f)", s.ui, s.f, s.ratio, x, y);
+    }
+    check(lua("local x, why = A.mouse('1', 2) return tostring(x) .. ' ' .. type(why)") == "nil string", "mo", "mouse('1', 2) was taken");
+    lua("A.screen(%d, %d)", W, H);
+    stop(a);
+    free_lib(a);
+}
+
+// ---- cl: a Lua state that closes with the module running (no stop()) --------------------------------------
+
+lua_State* g_main_state = nullptr;
+// a Lua state of its own for nuitest_c.dll (global C), loaded by Lua, so that lua_close frees the DLL, as in game
+bool own_state(Mod& c) {
+    g_main_state = L;
+    L = g_l.newstate();
+    g_l.openlibs(L);
+    c.file = "nuitest_c.dll";
+    c.var = "C";
+    std::string const r = lua("CL_OPEN = assert(package.loadlib([[%s\\nuitest_c.dll]], 'luaopen__nuitest')) C = CL_OPEN() return type(C)", g_dir.c_str());
+    return check(r == "table", "cl", "nuitest_c.dll in a state of its own: %s", r.c_str());
+}
+void close_state() {
+    g_l.close(L);
+    L = g_main_state;
+}
+bool gone(int ms) {
+    for (int t = 0; GetModuleHandleA("nuitest_c.dll"); t += 10) {
+        if (t >= ms) return false;
+        Sleep(10);
+    }
+    return true;
+}
+int g_cl_fail0 = 0;                       // the failures before cl: it ends at its first
+DWORD WINAPI cl_frames_main(void* n) {
+    for (LONG_PTR i = 0; i < reinterpret_cast<LONG_PTR>(n) && g_fail == g_cl_fail0; ++i) frame("cl");
+    return 0;
+}
+
+void t_cl() {
+    g_cl_fail0 = g_fail;
+    char const* const layer = "return C.layer(1, 0, 'R\\t100\\t100\\t200\\t200\\tFF0000FF')";
+    // 1. the state closes while the render thread is in the module's draw: with more frames to come, and with that one the
+    //    last; the module drives the hook, or a neighbour does. The fifth time the frame then stays long in the neighbour's
+    //    draw, called from the closing module's dispatcher
+    for (int k = 0; k < 5 && g_fail == g_cl_fail0; ++k) {
+        bool const slow_b = k == 4, drives = k < 2 || slow_b, more = k % 2 == 0 && !slow_b;
+        Mod b, c;
+        if (!drives) {
+            if (!load(b, "nuitest_b.dll", "B")) return;
+            start(b);
+        }
+        if (!own_state(c)) return;
+        start(c);
+        lua(layer);
+        frame("cl");
+        check(pixel(150, 150) == 0xFF0000, "cl", "the module does not draw");
+        std::swap(L, g_main_state);
+        if (drives) {
+            if (!load(b, "nuitest_b.dll", "B")) return;
+            start(b);
+        }
+        lua("return B.layer(1, 0, 'R\\t300\\t100\\t400\\t200\\t0000FFFF')");
+        check(luan("return B.status().clients") == 2, "cl", "%s clients, want 2", lua("return B.status().clients").c_str());
+        std::swap(L, g_main_state);
+        InterlockedExchange(&g_in_draw, 0);
+        InterlockedExchange(&g_draw_ms, slow_b ? 50 : 300);
+        InterlockedExchange(&g_draw_b_ms, slow_b ? 1500 : 0);
+        HANDLE th = CreateThread(nullptr, 0, &cl_frames_main, reinterpret_cast<void*>(LONG_PTR(more ? 40 : 1)), 0, nullptr);
+        while (!g_in_draw) Sleep(1);
+        close_state();
+        LONG const in = g_in_draw, in_b = g_in_draw_b;
+        InterlockedExchange(&g_draw_ms, 0);
+        InterlockedExchange(&g_draw_b_ms, 0);
+        bool const out = check(!in, "cl", "lua_close freed the DLL while the render thread was in its draw (%s, %s)", drives ? "drives the hook" : "a guest",
+                               more ? "drawing goes on" : "the last frame") &&
+                         check(!in_b, "cl", "lua_close freed the DLL while its dispatcher was in the neighbour's draw");
+        std::fflush(stdout);              // without the guard the thread now returns to code that is gone
+        WaitForSingleObject(th, 30000);
+        CloseHandle(th);
+        if (!out) return;
+        check(gone(0), "cl", "the module is still mapped after lua_close");
+        frame("cl");
+        check(luan("return B.status().clients") == 1 && pixel(150, 150) == BG && pixel(350, 150) == 0x0000FF, "cl",
+              "after lua_close: %s clients, pixels %06lx and %06lx", lua("return B.status().clients").c_str(), (unsigned long)pixel(150, 150),
+              (unsigned long)pixel(350, 150));
+        stop(b);
+        free_lib(b);
+        cache_empty("cl");
+    }
+    // 2. while its decode thread is in a decode: closed at once, mapped until the decode ends; frames meanwhile, also on
+    //    this thread, do not enter it
+    Mod c;
+    if (!own_state(c)) return;
+    start(c);
+    lua(layer);
+    InterlockedExchange(&g_decode_ms, 1500);
+    lua("C.tex_load([[%s\\pic.png]], 37, 37)", g_fix.c_str());
+    Sleep(100);
+    DWORD const t0 = GetTickCount();
+    close_state();
+    DWORD const took = GetTickCount() - t0;
+    InterlockedExchange(&g_decode_ms, 0);
+    bool const mapped = !gone(0);
+    frame("cl");
+    frame_render_thread("cl");
+    check(took < 1200 && mapped, "cl", "closed during a decode: %lu ms, mapped after it %d (1)", (unsigned long)took, int(mapped));
+    check(pixel(150, 150) == BG, "cl", "closed during a decode: still drawn");
+    check(gone(10000), "cl", "the module never unloaded after its decode");
+    // 3. opened twice in one state, garbage collected: still running; closed after stop(), and without start()
+    if (!own_state(c)) return;
+    start(c);
+    lua("CL_OPEN() collectgarbage() collectgarbage()");
+    check(lua("return C.status().running") == "true", "cl", "opening the module again stopped it");
+    close_state();
+    check(gone(0), "cl", "opened twice: still mapped after lua_close");
+    for (int k = 0; k < 2; ++k) {
+        if (!own_state(c)) return;
+        if (k) { start(c); frame("cl"); stop(c); }
+        close_state();
+        check(gone(0), "cl", "%s: still mapped after lua_close", k ? "stopped" : "never started");
+    }
+    // 4. opened by two states: the second closes, and only then the first starts, which closes during a draw
+    if (!own_state(c)) return;
+    lua_State* const main_state = g_main_state;
+    lua_State* const first = L;
+    L = main_state;
+    if (!own_state(c)) return;
+    close_state();                        // the second
+    check(!gone(0), "cl", "two states: gone with the second one");
+    L = first;
+    g_main_state = main_state;
+    start(c);
+    lua(layer);
+    frame("cl");
+    check(pixel(150, 150) == 0xFF0000, "cl", "two states: the first does not draw");
+    InterlockedExchange(&g_in_draw, 0);
+    InterlockedExchange(&g_draw_ms, 300);
+    HANDLE const th = CreateThread(nullptr, 0, &cl_frames_main, reinterpret_cast<void*>(LONG_PTR(1)), 0, nullptr);
+    while (!g_in_draw) Sleep(1);
+    close_state();
+    bool const in = g_in_draw != 0;
+    InterlockedExchange(&g_draw_ms, 0);
+    bool const out = check(!in, "cl", "a state that started after another one closed: lua_close freed the DLL during a draw");
+    std::fflush(stdout);
+    WaitForSingleObject(th, 30000);
+    CloseHandle(th);
+    if (!out) return;
+    check(gone(0), "cl", "two states: still mapped after both closed");
+    frame("cl");
+    cache_empty("cl");
+}
+
+// st: everything at once for some seconds, beside a render thread that never stops: fonts, pictures, icons, scales,
+// steps, two devices in turn, modules that stop, start, leave, and close with their Lua state. It passes when nothing
+// crashes or hangs, no call throws, and nothing is left. NUI_STRESS_SECONDS: how long (a release: 90).
+volatile LONG g_st_stop = 0, g_st_frames = 0;
+IDirect3DDevice8* g_st_dev[2];
+DWORD WINAPI st_frames_main(void*) {
+    for (int i = 1; !g_st_stop; ++i) {
+        if (i % 150 == 0) g_dev = g_st_dev[(i / 150) % 2];
+        frame("st");
+        InterlockedIncrement(&g_st_frames);
+        if (i % 40 == 0) advance(NUICACHE_GRACE_MS);
+    }
+    return 0;
+}
+void t_st() {
+    char const* const env = std::getenv("NUI_STRESS_SECONDS");
+    int const seconds = env && std::atoi(env) > 0 ? std::atoi(env) : 5;
+    if (!test_font()) return;
+    g_st_dev[0] = g_dev;
+    g_st_dev[1] = make_device();
+    if (!check(g_st_dev[1] != nullptr, "st", "no second device")) return;
+    Mod a, b, c;
+    if (!load(a, "nuitest_a.dll", "A")) return;
+    start_drawing(a);
+    InterlockedExchange(&g_st_stop, 0);
+    InterlockedExchange(&g_st_frames, 0);
+    HANDLE const th = CreateThread(nullptr, 0, &st_frames_main, nullptr, 0, nullptr);
+    unsigned seed = 12345;
+    auto const rnd = [&](unsigned n) { seed = seed * 1103515245u + 12345u; return (seed >> 16) % n; };
+    auto const act = [&](char const* m) {
+        switch (rnd(12)) {
+        case 0: lua("return %s.wintype(%u)", m, 1 + rnd(8)); break;
+        case 1: lua("return %s.screen(%d, %d, true, %g)", m, W, H, 0.8 + rnd(12) * 0.1); break;
+        case 2: case 3:
+            lua("local h = %s.font('nui test', %u) if h then return %s.layer(3, 5, 'F\\t' .. h .. '\\t30\\t300\\tFFFFFFFF\\t1\\tHello there') end", m, 8 + rnd(30), m);
+            break;
+        case 4: lua("for h = 2, 60 do %s.font_free(h) end", m); break;
+        case 5:
+            lua("local h = %s.tex_load([[%s\\pic.png]], %u, 0) return %s.layer(2, 1, ('Q\\t%%d\\t5\\t5\\t90\\t90\\t0\\t0\\t30\\t30\\tFFFFFFFF\\t1'):format(h))", m,
+                g_fix.c_str(), 10 + rnd(50), m);
+            break;
+        case 6: lua("for h = 2, 400 do %s.tex_free(h) end", m); break;
+        case 7: case 8:
+            lua("local t = {} for i = 0, 149 do t[#t + 1] = ('I\\t%%d\\t%%d\\t32\\t%%d\\tFFFFFFFF'):format(20 + i %% 30 * 34, 20 + math.floor(i / 30) * 34, %u + i) end "
+                "return %s.layer(4, 2, table.concat(t, '\\n'))", 4096 + rnd(3000), m);
+            break;
+        case 9:
+            for (int i = 0; i < 5; ++i) lua("return %s.layer_pos(%u, %d, %d, 0, %u, 900, 700)", m, 1 + rnd(4), -int(rnd(50)), -int(rnd(90)), rnd(90));
+            break;
+        case 10: lua("for i = 1, 4 do %s.layer(i) end return %s.icon_pages(%s)", m, m, rnd(2) ? "true" : "false"); break;
+        case 11: lua("%s.status() %s.prof() return %s.order(%d)", m, m, m, int(rnd(9)) - 4); break;
+        }
+    };
+    int closes = 0, frees = 0, stops = 0;
+    long acts = 0;
+    lua_State* other = nullptr;           // c's own
+    DWORD const t0 = GetTickCount();
+    while (GetTickCount() - t0 < DWORD(seconds) * 1000) {
+        act("A");
+        ++acts;
+        if (rnd(60) == 0) { stop(a); start(a); ++stops; }
+        if (!b.h && rnd(20) == 0) {
+            if (!load(b, "nuitest_b.dll", "B")) break;
+            start(b);
+        } else if (b.h) {
+            act("B");
+            if (rnd(30) == 0) { stop(b); free_lib(b); ++frees; }
+        }
+        if (!other && rnd(20) == 0) {
+            if (!own_state(c)) break;
+            start(c);
+            other = L;
+            L = g_main_state;
+        } else if (other) {
+            L = other;
+            act("C");
+            if (rnd(25) == 0) { g_l.close(L); other = nullptr; ++closes; }
+            L = g_main_state;
+        }
+    }
+    if (other) { g_l.close(other); ++closes; }
+    if (b.h) { stop(b); free_lib(b); }
+    double const errors = luan("return A.status().native_errors");
+    stop(a);
+    InterlockedExchange(&g_st_stop, 1);
+    bool const ended = check(WaitForSingleObject(th, 30000) == WAIT_OBJECT_0, "st", "the render thread hangs");
+    CloseHandle(th);
+    std::printf("  %d s: %ld rounds, %ld frames, %d states closed, %d modules stopped and freed, %d stopped and started\n", seconds, acts, long(g_st_frames), closes, frees, stops);
+    check(errors == 0, "st", "%.0f calls threw", errors);
+    check(g_st_frames > 20 && closes > 0 && frees > 0, "st", "too little happened");
+    free_lib(a);
+    g_dev = g_st_dev[0];
+    if (!ended) return;
+    check(gone(10000), "st", "nuitest_c.dll is still mapped");
+    if (load(a, "nuitest_a.dll", "A")) {  // the sweep of what the last ones shared
+        start_drawing(a);
+        stop(a);
+        free_lib(a);
+    }
+    g_st_dev[1]->Release();
+    cache_empty("st");
+}
+
+#include "font_render.hpp"
+
+// ---- th: thin plain-colour quads at fractional scales ---------------------------------------------------
+
+// runs of pixels of one colour down column x (or along row y) from a to b: the thickness of each line crossed
+std::vector<int> line_runs(Back& b, bool down, int fixed, int a, int e, std::uint32_t c) {
+    std::vector<int> out;
+    int n = 0;
+    for (int i = a; i <= e; ++i) {
+        bool const on = i < e && ((down ? b.row(i)[fixed] : b.row(fixed)[i]) & 0xFFFFFFu) == c;
+        if (on) ++n;
+        else if (n) { out.push_back(n); n = 0; }
+    }
+    return out;
+}
+
+void t_th() {
+    Mod a;
+    if (!load(a, "nuitest_a.dll", "A")) return;
+    start(a);
+    std::uint32_t const red = 0xFF0000, green = 0x00FF00;
+    int const kLines = 30;
+    int lines = 0;
+    lua("function RR(x0, y0, x1, y1, c) return table.concat({'R', x0, y0, x1, y1, c}, '\\t') end "
+        "TTH = A.tex_load([[%s\\pic.png]], 64, 64)", g_fix.c_str());
+    for (double s : {0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 1.1, 1.25, 1.33, 1.5, 1.75}) {
+        lua("return A.screen(%d, %d, false, %.9g)", W, H, s);
+        // 1. lines of one thickness: every one is there, all as thick as each other, at whole and other places
+        for (int th : {1, 2, 3})
+            for (double off : {0.0, 0.37}) {
+                lua("local t = {} for i = 0, %d do local p = 20 + i * 13 + %g t[#t + 1] = RR(p, 20, p + %d, 60, 'FF0000FF') "
+                    "t[#t + 1] = RR(20, 80 + p, 60, 80 + p + %d, 'FF0000FF') end return A.layer(1, 0, table.concat(t, '\\n'))",
+                    kLines - 1, off, th, th);
+                frame("th");
+                Back b;
+                if (!check(b.ok, "th", "no back buffer")) return;
+                int const want = std::max(1, int(std::floor(th * s + 0.5 + 1e-3)));
+                for (bool down : {false, true}) {
+                    std::vector<int> const r = line_runs(b, down, int(40 * s), 0, down ? H : W, red);
+                    int wrong = 0;
+                    for (int n : r) wrong += n != want;
+                    lines += int(r.size());
+                    check(int(r.size()) == kLines && wrong == 0, "th",
+                          "scale %g, %s lines %d thick at +%g: %d of %d drawn, %d of them not %d px", s, down ? "level" : "upright", th, off,
+                          int(r.size()), kLines, wrong, want);
+                }
+            }
+        // 2. a filled box with an outline, as buttons are drawn: closed, and the four sides equally thick
+        int bad = 0, n_box = 0;
+        lua("local t = {} for i = 0, 11 do for j = 0, 7 do local x, y, w, h = 20 + i * 43, 20 + j * 41, 25 + i, 22 + j "
+            "t[#t + 1] = RR(x, y, x + w, y + h, '0000FFFF') t[#t + 1] = RR(x, y, x + w, y + 1, 'FF0000FF') "
+            "t[#t + 1] = RR(x, y + h - 1, x + w, y + h, 'FF0000FF') t[#t + 1] = RR(x, y + 1, x + 1, y + h - 1, 'FF0000FF') "
+            "t[#t + 1] = RR(x + w - 1, y + 1, x + w, y + h - 1, 'FF0000FF') end end return A.layer(1, 0, table.concat(t, '\\n'))");
+        frame("th");
+        {
+            Back b;
+            int const want = std::max(1, int(std::floor(s + 0.5 + 1e-3)));
+            for (int i = 0; i < 12; ++i)
+                for (int j = 0; j < 8; ++j, ++n_box) {
+                    int const x0 = int((20 + i * 43 - 5) * s), x1 = int((20 + i * 43 + 25 + i + 5) * s) + 1;
+                    int const y0 = int((20 + j * 41 - 5) * s), y1 = int((20 + j * 41 + 22 + j + 5) * s) + 1;
+                    // the drawn box, then: outside want px everything is the fill, inside them everything the outline
+                    int l = W, r = -1, t = H, m = -1, off = 0;
+                    for (int y = y0; y < y1; ++y)
+                        for (int x = x0; x < x1; ++x)
+                            if ((b.row(y)[x] & 0xFFFFFFu) != BG) { l = std::min(l, x); r = std::max(r, x); t = std::min(t, y); m = std::max(m, y); }
+                    for (int y = t; y <= m; ++y)
+                        for (int x = l; x <= r; ++x) {
+                            bool const edge = x < l + want || x > r - want || y < t + want || y > m - want;
+                            off += (b.row(y)[x] & 0xFFFFFFu) != (edge ? red : 0x0000FFu);
+                        }
+                    bad += r < 0 || off > 0;
+                }
+        }
+        check(bad == 0, "th", "scale %g: %d of %d outlined boxes not closed, or with sides of different thickness", s, bad, n_box);
+        // 3. rows of 1 px one under the other (small drawn shapes): no gap, and no longer or shorter than their place by over a pixel
+        lua("local t = {} for i = 0, 39 do t[#t + 1] = RR(20, 20 + i, 60, 21 + i, 'FF0000FF') end return A.layer(1, 0, table.concat(t, '\\n'))");
+        frame("th");
+        {
+            Back b;
+            std::vector<int> const r = line_runs(b, true, int(40 * s), 0, H, red);
+            check(r.size() == 1 && std::fabs(r[0] - 40 * s) <= 2, "th", "scale %g: 40 stacked rows drawn as %d pieces, the first %d px", s,
+                  int(r.size()), r.empty() ? 0 : r[0]);
+        }
+        // 4. pictures with a 1 px frame touching them, as icons are drawn: the frame covers no pixel of the picture, and
+        // the fit costs no batch
+        std::vector<std::uint32_t> bare;
+        int covered = 0, open = 0;
+        for (int with = 0; with < 2; ++with) {
+            lua("local t = {} for i = 0, 23 do local x, y = 20 + (i %% 6) * 87, 20 + math.floor(i / 6) * 83 "
+                "t[#t + 1] = table.concat({'Q', TTH, x, y, x + 64, y + 48, 0, 0, 64, 48, 'FFFFFFFF', 1}, '\\t') if %d == 1 then "
+                "t[#t + 1] = RR(x - 1, y - 1, x + 65, y, '00FF00FF') t[#t + 1] = RR(x - 1, y + 48, x + 65, y + 49, '00FF00FF') "
+                "t[#t + 1] = RR(x - 1, y, x, y + 48, '00FF00FF') t[#t + 1] = RR(x + 64, y, x + 65, y + 48, '00FF00FF') end end "
+                "return A.layer(1, 0, table.concat(t, '\\n'))", with);
+            frame("th");
+            Back b;
+            if (!with) {
+                for (int y = 0; y < H; ++y) bare.insert(bare.end(), b.row(y), b.row(y) + W);
+                continue;
+            }
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    std::uint32_t const was = bare[std::size_t(y) * W + x] & 0xFFFFFFu;
+                    covered += was != BG && (b.row(y)[x] & 0xFFFFFFu) != was;
+                }
+            for (int i = 0; i < 24; ++i) {
+                int const x = int((20 + (i % 6) * 87 + 32) * s), y = int((20 + (i / 6) * 83 + 24) * s);
+                open += line_runs(b, true, x, y - int(32 * s), y + int(32 * s), green).size() != 2;
+                open += line_runs(b, false, y, x - int(40 * s), x + int(40 * s), green).size() != 2;
+            }
+        }
+        check(covered == 0, "th", "scale %g: frames cover %d pixels of the pictures they surround", s, covered);
+        check(open == 0, "th", "scale %g: %d of 48 pairs of frame sides not both drawn", s, open);
+        check(luan("return A.status().drawn_batches") == 2 && luan("return A.status().batches") == 2, "th",
+              "scale %g: framed pictures built as %s batches and drawn as %s, want 2", s, lua("return A.status().batches").c_str(),
+              lua("return A.status().drawn_batches").c_str());
+        // 5. a line that has to go over a picture drawn before it (it ends half a pixel short of it) stays over it,
+        // whatever batch it was merged into for its old place
+        int hidden = 0;
+        for (int k = 0; k < 8; ++k) {
+            lua("return A.layer(1, 0, table.concat({RR(300, 300, 310, 310, 'FF0000FF'), table.concat({'Q', TTH, 20, %d.5, 84, %d.5, 0, 0, 64, "
+                "48, 'FFFFFFFF', 1}, '\\t'), RR(20, %d, 84, %d, '00FF00FF')}, '\\n'))", 41 + k, 89 + k, 40 + k, 41 + k);
+            frame("th");
+            Back b;
+            hidden += line_runs(b, true, int(50 * s), 0, H, green).size() != 1;
+        }
+        check(hidden == 0, "th", "scale %g: %d of 8 lines hidden by a picture drawn before them", s, hidden);
+        // 6. the same in a long layer scrolled under a clip: each step is built into the list of the step before last,
+        // and the fit needs the order this step's quads were drawn in, so it must be what a new layer draws
+        if (s != 0.8 && s != 1.25 && s != 1.5) continue;
+        lua("local t = {RR(300, 0, 310, 4000, 'FF0000FF')} for i = 0, 49 do local x, y = 20 + i %% 3, 5 + i * 77 + (i %% 2) / 2 "
+            "t[#t + 1] = table.concat({'Q', TTH, x, y, x + 64, y + 48, 0, 0, 64, 48, 'FFFFFFFF', 1}, '\\t') "
+            "t[#t + 1] = RR(x - 1, math.floor(y) - (i + 1) %% 2, x + 65, math.floor(y) + i %% 2, '00FF00FF') t[#t + 1] = RR(x - 1, y + 48, x + 65, y + 49, '00FF00FF') "
+            "t[#t + 1] = RR(x - 1, y, x, y + 48, '00FF00FF') t[#t + 1] = RR(x + 64, y, x + 65, y + 48, '00FF00FF') "
+            "for k = 1, i %% 4 do t[#t + 1] = RR(150, y + k * 9, 170, y + k * 9 + 1, '00FF00FF') end end PAGE = table.concat(t, '\\n') return A.layer(1, 0, PAGE)");
+        int differ = 0;
+        std::vector<std::uint64_t> steps;
+        for (int again = 0; again < 2; ++again)
+            for (int k = 0; k < 60; ++k) {
+                int const at = k * 211 % 3300;
+                lua("return A.layer_pos(1, 0, %d, 0, %d, 400, %d)", 30 - at, at + k % 5, at + 90 + k * 3);
+                if (again) lua("return A.layer(1, 0, PAGE)");          // it keeps its place and clip: a new list
+                frame("th");
+                std::uint64_t const px = hash_rect(kAll);
+                if (!again) steps.push_back(px); else differ += px != steps[std::size_t(k)];
+            }
+        check(differ == 0, "th", "scale %g: %d of 60 scrolled layers of framed pictures differ from the same ones sent anew", s, differ);
+        lua("A.layer(1) return A.layer_pos(1, 0, 0)");
+    }
+    std::printf("  %d thin lines measured\n", lines);
+    lua("A.screen(%d, %d, false, 1) RR = nil", W, H);
+    stop(a);
+    free_lib(a);
+    cache_empty("th");
+}
+
 int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetUnhandledExceptionFilter(crashed);
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 5) {
-        std::printf("usage: test_render.exe <dll dir> <FFXiMain.dll copy> <ffxi dir> <fixtures> [--only a,b] [--golden f] [--update-golden] [--d3d8 dll]\n");
+        std::printf("usage: test_render.exe <dll dir> <FFXiMain.dll copy> <ffxi dir> <fixtures> [--only a,b] [--golden f] [--update-golden] [--d3d8 dll] [--lua dll]\n");
         return 2;
     }
     g_dir = argv[1];
@@ -2142,10 +3485,12 @@ int main(int argc, char** argv) {
         else if (a == "--update-golden") { g_update = true; }
         else if (a == "--d3d8") { g_d3d8 = v; ++i; }
         else if (a == "--big") { g_big = v; ++i; }
+        else if (a == "--lua") { g_lua_dll = v; ++i; }
+        else if (a == "--shots") { g_shots = v; ++i; }
     }
     if (!g_golden_path.empty()) golden_load();
     if (!LoadLibraryA(argv[2])) { std::printf("cannot load %s\n", argv[2]); return 2; }   // unpacks the client code
-    if (!lua_init()) { std::printf("no lua5.1.dll\n"); return 2; }
+    if (!lua_init()) { std::printf("no lua5.1.dll (%s)\n", g_lua_dll.c_str()); return 2; }
     g_dev = make_device();
     if (!g_dev) { std::printf("no D3D8 device (%s)\n", g_d3d8.c_str()); return 2; }
     g_dev_base = refs(g_dev);
@@ -2154,7 +3499,8 @@ int main(int argc, char** argv) {
     Test const tests[] = {{"e1", t_e1}, {"e2", t_e2}, {"e3c", t_e3c}, {"e4", t_e4}, {"e5", t_e5},
                           {"e7", t_e7}, {"e8", t_e8}, {"wt", t_wt}, {"fr", t_fr}, {"fb", t_fb}, {"ti", t_ti}, {"gr", t_gr}, {"fpu", t_fpu}, {"bb", t_bb},
                           {"vc", t_vc}, {"lp", t_lp}, {"ic", t_ic}, {"lk", t_lk}, {"bench", t_bench}, {"pd", t_pd}, {"ex", t_ex}, {"rt", t_rt},
-                          {"rv", t_rv}, {"tl", t_tl}};
+                          {"rv", t_rv}, {"tl", t_tl}, {"ir", t_ir}, {"bk", t_bk}, {"cp", t_cp}, {"pg", t_pg}, {"sc", t_sc}, {"ss", t_ss}, {"od", t_od}, {"mo", t_mo}, {"cl", t_cl},
+                          {"tf", t_tf}, {"ts", t_ts}, {"tn", t_tn}, {"th", t_th}, {"st", t_st}};
     int failed = 0, ran = 0;
     if (only.count("fmt")) only.insert("e7");           // the fmt golden is checked by e7
     for (Test const& t : tests) {

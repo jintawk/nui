@@ -1,5 +1,5 @@
-// hd_test.cpp - Assets::load against a made-up install, natively on Linux and with no game files: file_read and
-// file_read_at below serve the install from memory.
+// hd_test.cpp - Assets::load against a made-up install, natively on Linux and with no game files: file_read,
+// file_read_at and FileAt below serve the install from memory.
 //
 // An HD texture pack stores the game's UI art at 2, 4 or 8 times its size. Enlarged texel by texel, such a texture
 // must load to exactly the stock atlas, frame recipe and glyphs, in every texture format the loader reads (DXT1,
@@ -11,6 +11,8 @@
 // shape: its body is the whole newtex, and its rules tile, running past their 32 x 32 textures (80 x 5 on hfr1,
 // 5 x 80 on vfr1), so a sheet left alone is not mistaken for a scaled one. A real pack's shape, newtex alone at 4x and
 // the sheet left alone, loads as the stock art.
+//
+// The same load with the menu DAT's part taken from an earlier one (Assets::load's `same`) must be the same too.
 //
 //   sh test/hd_linux/run.sh
 #include "assets.hpp"
@@ -44,6 +46,20 @@ bool file_read_at(std::string const& path, std::uint64_t off, void* dst, std::si
     auto it = g_fs.find(path);
     if (it == g_fs.end() || off + n > it->second.size()) return false;
     std::memcpy(dst, it->second.data() + off, n);
+    return true;
+}
+
+FileAt::FileAt(std::string const& path) : h(nullptr) {
+    auto it = g_fs.find(path);
+    if (it == g_fs.end()) return;
+    h = &it->second;
+    size = it->second.size();
+    open = true;
+}
+FileAt::~FileAt() {}
+bool FileAt::read(std::uint64_t off, void* dst, std::size_t n) const {
+    if (!open || off + n > size) return false;
+    std::memcpy(dst, static_cast<std::vector<unsigned char> const*>(h)->data() + off, n);
     return true;
 }
 
@@ -410,6 +426,15 @@ int main() {
             same_metrics(tag, base, got);
             same_atlas(tag, base, got);
             same_metrics(tag + ", measured only", base_m, load("C:\\hd-metrics\\", hd, false));
+            install("C:\\hd\\", hd);
+            nui::Assets again, measured;
+            again.load("C:\\hd\\", int(kWindowType), kMenuFid, true, &got);
+            measured.load("C:\\hd\\", int(kWindowType), kMenuFid, false, &got);
+            uninstall("C:\\hd\\");
+            same_metrics(tag + ", the menu part reused", base, again);
+            same_atlas(tag + ", the menu part reused", base, again);
+            same_metrics(tag + ", the menu part reused, measured only", base_m, measured);
+            check(tag + ": the reuse reads less", again.read_bytes < got.read_bytes && measured.read_bytes * 10 < got.read_bytes);
         }
     }
 

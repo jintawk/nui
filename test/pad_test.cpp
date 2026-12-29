@@ -536,9 +536,18 @@ int run_wrapper() {
     return 0;
 }
 
+LONG WINAPI crashed(EXCEPTION_POINTERS* ep) {
+    std::printf("CRASH exception %08lx at %p\n", ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress);
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 3);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    SetUnhandledExceptionFilter(crashed);
     std::string const mode = argc > 1 ? argv[1] : "main";
     if (mode == "main") run_main(argc > 2 ? argv[2] : "layout_padhook.txt");
     else if (mode == "nomatch") run_nomatch();

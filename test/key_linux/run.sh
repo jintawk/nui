@@ -30,13 +30,14 @@ echo "-- the event read's thunk"
 dis thunk_events.bin "$THUNK_E"
 
 if [ "$1" = "--self-test" ]; then
-    # each fault: the define, the test that must fail
-    for case in NO_HEARTBEAT:key_logic TAKE_HELD:key_logic LEAK_HELD:key_logic NO_EVENTS:key_logic NO_DRAIN:key_logic NO_PRIME:key_logic \
-                NO_CMP:key_sites FIRST_MATCH:key_sites; do
-        fault=${case%%:*}; test=${case#*:}
-        g++ $FLAGS "-DKEYHOOK_FAULT_$fault" "$test.cpp" -o "$OUT/key_fault"
-        if (cd "$OUT" && ./key_fault "$LAYOUT" >/dev/null 2>&1) 2>/dev/null; then
-            echo "self-test: KEYHOOK_FAULT_$fault was not caught" >&2
+    # each fault: the define, the test that must fail, the check of it that is about the fault
+    for case in NO_HEARTBEAT:key_logic:KEY-13 TAKE_HELD:key_logic:KEY-3 LEAK_HELD:key_logic:KEY-4 NO_EVENTS:key_logic:KEY-2 \
+                NO_DRAIN:key_logic:KEY-7 NO_PRIME:key_logic:KEY-15 NO_CMP:key_sites:EXEC-3 FIRST_MATCH:key_sites:SITE-3; do
+        fault=${case%%:*}; test=${case#*:}; want=${test#*:}; test=${test%%:*}
+        g++ $FLAGS "-DKEYHOOK_FAULT_$fault" "$test.cpp" -o "$OUT/key_fault" ||
+            { echo "FAIL [build] KEYHOOK_FAULT_$fault did not build" >&2; exit 1; }
+        if (cd "$OUT" && ./key_fault "$LAYOUT" > fault.log 2>&1) 2>/dev/null || ! grep -q "^FAIL $want:" "$OUT/fault.log"; then
+            echo "self-test: KEYHOOK_FAULT_$fault was not caught by $want" >&2
             exit 1
         fi
         echo "self-test: KEYHOOK_FAULT_$fault caught"

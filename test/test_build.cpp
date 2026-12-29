@@ -22,10 +22,15 @@
 //            quads with their states, every pair of overlapping quads keeps its order, batches tile the
 //            list, no two neighbours share a state, never more batches; equal byte for byte to the
 //            phase-1 prototype (native agent's merge_list, verbatim below); ops_replay = ops_draw + merge
+//   scroll   a layer built from the commands in its clip only equals the full build byte for byte
+//   order    the search for a moved quad that has to be drawn over another (order_broken) against one that compares
+//            every moved quad with every quad: the same answer, and the same list drawn, on random lists
 //   num      the integer fast path against float(atof) for every integer -9,999,999..9,999,999, "-0",
 //            leading zeros; the colour fast path against strtoul on 2,000,000 random 8-digit colours
 //   1.2.6    the code review's fixes in pure functions, before the records (review_checks): decode sig
-//            pic read clamp title recipe assets handles; 1.2.10 fmt; 1.3.1 hd (an HD texture pack)
+//            pic read clamp title recipe assets handles; 1.2.10 fmt; 1.3.1 hd (an HD texture pack);
+//            1.4.0 jpeg (fixtures/prog.jpg and base.jpg, pixel for pixel)
+//   fonts    src/font.cpp: futf fpack fkey fpage fname fgdi fops (font_checks.hpp)
 // A failure prints "FAIL [tag] ..." (tags: parse quad draw merge num and the 1.2.6 ones) and the exit code is 1.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -33,22 +38,30 @@
 #include "assets.hpp"
 #include "cache.hpp"
 #include "client.hpp"
+#include "face.hpp"
 #include "ops.hpp"
+#include "pages.hpp"
 #include "textures.hpp"
 #include "ui.hpp"
+#ifndef NUI_TEST_REFERENCE
+#include "../src/d3d8_backend.cpp"       // for what it keeps to itself: scale_and_fit, order_broken, merge_moved
+#endif
 
 #include "png_write.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -216,8 +229,8 @@ std::string rtext(Rng& r) {
     return s;
 }
 std::string rline(Rng& r) {
-    static char const kinds[] = "WTHRQIGCc";
-    char const k = r.p(97) ? kinds[r.next() % 9] : char(r.in(0x21, 0x7E));
+    static char const kinds[] = "WTHRQIGCcF";
+    char const k = r.p(97) ? kinds[r.next() % 10] : char(r.in(0x21, 0x7E));
     std::vector<std::string> f;
     f.push_back(std::string(1, k) + (r.p(3) ? "x" : ""));
     auto nums = [&](int n) { for (int i = 0; i < n; ++i) f.push_back(rnum(r)); };
@@ -230,6 +243,7 @@ std::string rline(Rng& r) {
     case 'I': nums(3); f.push_back(r.p(70) ? std::to_string(r.in(4096, 4200)) : rnum(r)); f.push_back(rcol(r)); if (r.p(50)) f.push_back(r.p(60) ? "2" : rnum(r)); break;
     case 'G': nums(4); f.push_back(rnum(r)); f.push_back(rcol(r)); break;
     case 'C': nums(4); break;
+    case 'F': nums(3); f.push_back(rcol(r)); f.push_back(r.p(70) ? std::to_string(r.in(0, 4)) : rnum(r)); f.push_back(rtext(r)); break;
     default: break;
     }
     if (r.p(4) && f.size() > 1) f.pop_back();                 // too few fields
@@ -281,6 +295,7 @@ std::vector<std::string> fuzz_docs() {
     return d;
 }
 
+#ifndef NUI_TEST_REFERENCE                                  // the merge is only checked in the library's build
 // ---- reference merge: the phase-1 prototype (p1_native, native/src/d3d8_backend.cpp merge_list), verbatim
 void proto_merge(std::vector<Vtx>& v, std::vector<Batch> const& in, std::vector<Batch>& out) {
     struct Q { float x0, y0, x1, y1; uint32_t at; };
@@ -399,6 +414,116 @@ bool check_merge(DrawList const& raw, DrawList const& m, std::string const& name
     if (ser_dl(p) != ser_dl(m)) { fail("merge", name + ": differs from the phase-1 prototype merge"); return false; }
     return true;
 }
+#endif
+
+// ---- order: d3d8_backend.cpp's search among moved quads -----------------------------------------------------
+#ifndef NUI_TEST_REFERENCE
+// the answer by definition: every moved quad against every quad on the other side of it than it was drawn
+bool order_broken_all(std::vector<Vtx> const& v, std::vector<Batch> const& batches,
+                      std::vector<uint32_t> const& order, std::vector<uint32_t> const& moved) {
+    if (moved.empty() || order.size() != v.size() / 6) return false;      // nothing moved, or never reordered
+    for (Batch const& b : batches)                         // merged twice before: not sure, so merge again
+        if (!std::is_sorted(order.begin() + b.first / 6, order.begin() + (b.first + b.count) / 6)) return true;
+    for (uint32_t m : moved) {
+        float x0 = v[m].x, y0 = v[m].y, x1 = v[m + 5].x, y1 = v[m + 5].y;
+        uint32_t const mine = order[m / 6];
+        for (Batch const& b : batches) {
+            uint32_t from = b.first / 6, to = (b.first + b.count) / 6;
+            if (m >= b.first && m < b.first + b.count) continue;
+            auto const at = uint32_t(std::lower_bound(order.begin() + from, order.begin() + to, mine) - order.begin());
+            if (b.first < m) from = at; else to = at;
+            for (uint32_t i = from * 6; i < to * 6; i += 6) {
+                float ax = v[i].x, ay = v[i].y, bx = ax, by = ay;
+                for (uint32_t k = i + 1; k < i + 6; ++k) {
+                    ax = std::min(ax, v[k].x); ay = std::min(ay, v[k].y);
+                    bx = std::max(bx, v[k].x); by = std::max(by, v[k].y);
+                }
+                if (!(ax >= x1 || bx <= x0 || ay >= y1 || by <= y0)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void order_checks() {
+    Rng r(4711);
+    float const scales[] = {0.6f, 0.75f, 0.9f, 1.1f, 1.25f, 1.33f, 1.5f, 1.75f};
+    int yes = 0, no = 0, merged = 0;
+    // lists as the renderer makes them: outlined boxes with text and pictures, merged, scaled and fitted
+    for (int round = 0; round < 3000; ++round) {
+        DrawList dl;
+        int const n = r.in(1, round % 10 == 0 ? 400 : 60), w = r.in(40, 900), h = r.in(40, 700);
+        for (int i = 0; i < n; ++i) {
+            float const x = float(r.in(0, w)) + (r.p(30) ? 0.5f : 0.0f), y = float(r.in(0, h)) + (r.p(30) ? 0.37f : 0.0f);
+            float const bw = float(r.in(1, 60)), bh = float(r.in(1, 40));
+            auto const solid = [&](float x0, float y0, float x1, float y1) {
+                dl.quad(kTexAtlas, kPoint, x0, y0, x1, y1, kWhiteX + 2, kWhiteY + 2, kWhiteX + 6, kWhiteY + 6, 0xFF00FF00u);
+            };
+            dl.blend = r.p(40);
+            if (r.p(50)) dl.quad(r.p(50) ? int(kTexAtlas) : r.in(2, 5), r.p(80) ? kPoint : kLinear, x, y, x + bw, y + bh, 0, 0, bw, bh, 0xFFFFFFFFu);
+            if (r.p(30)) solid(x, y, x + bw, y + bh);
+            if (r.p(60)) {
+                solid(x - 1, y - 1, x + bw + 1, y);
+                solid(x - 1, y + bh, x + bw + 1, y + bh + 1);
+                solid(x - 1, y, x, y + bh);
+                solid(x + bw, y, x + bw + 1, y + bh);
+            }
+            if (round % 4 == 0 && r.p(5)) merge_batches(dl);      // and drawn into after a merge
+        }
+        merge_batches(dl);
+        std::vector<Vtx> v = dl.v;
+        std::vector<uint32_t> moved;
+        scale_and_fit(v, dl.batches, scales[r.in(0, 7)], moved);
+        if (dl.order.empty() || moved.empty()) continue;
+        ++merged;
+        bool const want = order_broken_all(v, dl.batches, dl.order, moved), got = order_broken(v, dl.batches, dl.order, moved);
+        ++(want ? yes : no);
+        if (want != got) { fail("order", "list " + std::to_string(round) + ": " + (got ? "found" : "missed") + " a quad on the wrong side"); continue; }
+        std::vector<Batch> ba = dl.batches, bb = dl.batches;      // and what is drawn then
+        std::vector<Vtx> a = v, b = v;
+        if (want) merge_moved(a, ba, dl.order);
+        if (got) merge_moved(b, bb, dl.order);
+        if (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(Vtx)) != 0 || ba.size() != bb.size()) fail("order", "list " + std::to_string(round) + ": drawn otherwise");
+    }
+    // any list: quads anywhere (also turned round, empty or without end), any order that is sorted within its batches or not, any quads moved
+    int ryes = 0, rno = 0;
+    float const inf = HUGE_VALF;
+    for (int round = 0; round < 20000; ++round) {
+        uint32_t const n = uint32_t(r.in(1, round % 20 == 0 ? 700 : 150));
+        float const span = float(r.p(50) ? r.in(20, 800) : r.in(800, 20000)), size = float(r.in(1, 60));
+        std::vector<Vtx> v(n * 6);
+        for (uint32_t q = 0; q < n; ++q) {
+            float x0 = float(r.in(0, 1000)) * span / 1000, y0 = float(r.in(0, 1000)) * span / 1000;
+            float x1 = x0 + float(r.in(0, 100)) * size / 100, y1 = y0 + float(r.in(0, 100)) * size / 100;
+            if (r.p(2)) std::swap(x0, x1);
+            if (r.in(0, 999) == 0) x1 = inf;
+            for (int c = 0; c < 6; ++c) {
+                v[q * 6 + uint32_t(c)] = Vtx {};
+                v[q * 6 + uint32_t(c)].x = c == 1 || c == 4 || c == 5 ? x1 : x0;
+                v[q * 6 + uint32_t(c)].y = c == 2 || c == 3 || c == 5 ? y1 : y0;
+            }
+        }
+        std::vector<uint32_t> order(n), moved;
+        for (uint32_t q = 0; q < n; ++q) order[q] = q;
+        for (int k = r.p(20) ? 0 : r.in(1, 60); k > 0; --k) std::swap(order[r.next() % n], order[r.next() % n]);
+        std::vector<Batch> batches;
+        for (uint32_t at = 0; at < n;) {
+            uint32_t const c = std::min(n - at, uint32_t(r.in(1, r.p(50) ? 3 : 200)));
+            batches.push_back(Batch {int(batches.size()), 0, 0, at * 6, c * 6});
+            if (!r.p(1)) std::sort(order.begin() + at, order.begin() + at + c);
+            at += c;
+        }
+        int const some = r.in(1, 100);
+        for (uint32_t q = 0; q < n; ++q)
+            if (r.p(some) && v[q * 6].x < v[q * 6 + 5].x && v[q * 6].y < v[q * 6 + 5].y) moved.push_back(q * 6);
+        bool const want = order_broken_all(v, batches, order, moved), got = order_broken(v, batches, order, moved);
+        ++(want ? ryes : rno);
+        if (want != got) fail("order", "random list " + std::to_string(round) + ": " + (got ? "found" : "missed") + " a quad on the wrong side");
+    }
+    std::printf("  order: %d fitted lists, %d with a quad on the wrong side; %d random lists, %d with one\n", merged, yes, ryes + rno, ryes);
+    if (yes < 50 || no < 50 || ryes < 500 || rno < 500) fail("order", "the lists do not cover both answers");
+}
+#endif
 
 // ---- builds -------------------------------------------------------------------------------------------
 Assets* g_assets = nullptr;
@@ -449,6 +574,7 @@ void random_quads(Rng& r, DrawList& dl, int n) {
     }
 }
 
+#ifndef NUI_TEST_REFERENCE
 // a random list for the merge alone: few states, heavy overlap, edges that touch
 void random_merge_list(Rng& r, DrawList& dl) {
     dl.clear();
@@ -463,6 +589,7 @@ void random_merge_list(Rng& r, DrawList& dl) {
         dl.quad(s >> 1, r.p(90) ? 0 : 2, x0, y0, x0 + w, y0 + h, 0, 0, w, h, 0xFFFFFFFFu);
     }
 }
+#endif
 
 double qpc_us() {
     static LARGE_INTEGER f {};
@@ -536,6 +663,187 @@ void records(Stream& s, std::vector<FixState> const& fx) {
 
 // ---- checks of the new code alone ----------------------------------------------------------------------
 #ifndef NUI_TEST_REFERENCE
+// The backend merges a list again inside a draw (thin quads moved at a fractional scale) while the Lua thread builds:
+// both at once must give what each gives alone. A crash is a failure of the check too.
+struct MergeThread { std::vector<DrawList> const* raw; std::vector<std::string> const* want; volatile LONG stop, wrong, n; };
+DWORD WINAPI merge_thread_main(void* p) {
+    MergeThread& m = *static_cast<MergeThread*>(p);
+    for (std::size_t i = 0; !m.stop; i = (i + 1) % m.raw->size()) {
+        DrawList d = (*m.raw)[i];
+        merge_batches(d);
+        if (ser_dl(d) != (*m.want)[i]) InterlockedIncrement(&m.wrong);
+        InterlockedIncrement(&m.n);
+    }
+    return 0;
+}
+// Two threads in one list's memory break the heap, and stdio with it, so the line is written without either; and the
+// damage can end as an exception nobody catches (std::terminate, then abort) as well as a fault. One run in about
+// fifteen of the fault variant died without a line while this used printf and watched for faults only.
+void merge_thread_died() {
+    static char const msg[] = "FAIL [merge] a crash while two threads merge\n";
+    DWORD n = 0;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), msg, sizeof msg - 1, &n, nullptr);
+    TerminateProcess(GetCurrentProcess(), 1);
+}
+LONG WINAPI merge_thread_crash(EXCEPTION_POINTERS*) { merge_thread_died(); return EXCEPTION_EXECUTE_HANDLER; }
+void merge_thread_abort(int) { merge_thread_died(); }
+void merge_thread_checks(std::vector<FixState> const& fx) {
+    std::vector<DrawList> raw;
+    std::vector<std::string> want;
+    for (FixState const& st : fx)
+        for (FixLayer const& L : st.layers) {
+            raw.emplace_back();
+            build(L, nullptr, raw.back(), false);
+            DrawList m = raw.back();
+            merge_batches(m);
+            want.push_back(ser_dl(m));
+        }
+    MergeThread m {&raw, &want, 0, 0, 0};
+    std::fflush(stdout);
+    LPTOP_LEVEL_EXCEPTION_FILTER const old = SetUnhandledExceptionFilter(&merge_thread_crash);
+    std::terminate_handler const old_term = std::set_terminate(&merge_thread_died);
+    void (*const old_abort)(int) = std::signal(SIGABRT, &merge_thread_abort);
+    HANDLE const th = CreateThread(nullptr, 0, &merge_thread_main, &m, 0, nullptr);
+    long wrong = 0, n = 0;
+    for (DWORD const t0 = GetTickCount(); GetTickCount() - t0 < 700 || (m.n < 200 && GetTickCount() - t0 < 10000); ++n) {
+        DrawList d = raw[std::size_t(n) % raw.size()];
+        merge_batches(d, true);
+        wrong += ser_dl(d) != want[std::size_t(n) % raw.size()];
+    }
+    m.stop = 1;
+    if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+    SetUnhandledExceptionFilter(old);
+    std::set_terminate(old_term);
+    std::signal(SIGABRT, old_abort);
+    if (wrong || m.wrong || !m.n)
+        fail("merge", "two threads merging at once: " + std::to_string(wrong) + " of " + std::to_string(n) + " lists wrong on the Lua thread, " + std::to_string(m.wrong) +
+             " of " + std::to_string(m.n) + " in the draw");
+    std::printf("  merge: %ld and %ld lists merged on two threads at once\n", n, long(m.n));
+}
+
+// A scrolled layer built from the commands in its clip only (ops_replay's extents) against the full build of the
+// same place, byte for byte: every captured layer, a long page with nested clips and a window, and texts with
+// broken numbers, each at random offsets and clips, the boxes found at one place and used at the others.
+// Each text is drawn at one of five scales (Lua's, the target's: supersampled too) with F commands among its own, its
+// icons on pages in every other step; the list built into is always the one before last, as the host does it.
+void scroll_checks(std::vector<FixState> const& fx, std::string const& fixtures) {
+    HMODULE const gdi32 = LoadLibraryA("gdi32.dll");
+    auto const add = reinterpret_cast<int(WINAPI*)(LPCWSTR, DWORD, PVOID)>(reinterpret_cast<void*>(GetProcAddress(gdi32, "AddFontResourceExW")));
+    if (!add || !add(to_wide(fixtures + "\\nuitest.ttf").c_str(), 0x10 /* FR_PRIVATE */, nullptr)) { fail("scroll", "cannot load nuitest.ttf"); return; }
+    float const scales[][2] = {{1, 1}, {1.25f, 1.25f}, {1, 2}, {1.25f, 2.5f}, {0.5f, 0.5f}};
+    constexpr int kScales = 5;
+    std::map<int, FontFace> faces[kScales];
+    for (int i = 0; i < kScales; ++i)
+        for (int h : {2, 3}) {
+            std::string why;
+            if (!face_open("nui test", h == 2 ? 14 : 61, h == 2 ? 400 : 700, scales[i][0], scales[i][1], faces[i][h], why)) { fail("scroll", why); return; }
+        }
+    auto const f_line = [](Rng& q, int y) {
+        char b[160];
+        std::snprintf(b, sizeof b, "F\t%d\t%d.%d\t%d.%d\tFFE0A0%02X\t%d\t%s %d", q.p(90) ? 2 : 3, q.in(-20, 600), q.in(0, 9), y, q.in(0, 9), q.in(1, 255), q.in(0, 3),
+                      q.p(50) ? "Ag|jy \303\251" : "(Some text)", y);
+        return std::string(b);
+    };
+    std::vector<std::string> texts;
+    Rng r(77);
+    for (FixState const& st : fx)
+        for (FixLayer const& L : st.layers) {
+            texts.push_back(L.text);
+            for (int k = 0; k < 4; ++k) {
+                texts.push_back(mutate(r, L.text));
+                for (int i = 0; i < 12; ++i) texts.back() += "\n" + f_line(r, r.in(-60, 1400));
+                for (int i = 0; i < 12; ++i)
+                    texts.back() += "\nI\t" + std::to_string(r.in(-20, 900)) + "\t" + std::to_string(r.in(-60, 1400)) + ".5\t" + std::to_string(r.in(8, 90)) + "\t" +
+                                    std::to_string(r.in(4096, 4099)) + "\tFFFFFFFF";
+            }
+        }
+    std::string ft;                       // the same page again and again: text in a system font, at every scale
+    for (int i = 0; i < 1000; ++i) ft += (i ? "\n" : "") + f_line(r, i * 9);
+    std::size_t const fpage = texts.size(), page = fpage + kScales;
+    texts.insert(texts.end(), kScales, ft);
+    std::string t = "W\t0\t0\t700\t9000\tA page\n";
+    for (int i = 0; i < 1000; ++i) {
+        char b[400];
+        std::snprintf(b, sizeof b, "R\t%d\t%d.25\t%d\t%d\t%08X\nT\t%d\t%d.5\tFFE0E0E0\tline %d of the page\nC\t20\t%d\t90.5\t%d\n"
+                      "H\t12\t%d\t7\tFFFFFFFF\ta cut line\nc\nG\t300\t%d\t120\t8\t0.4\tFF80FF80\n", r.in(0, 40), i * 9, r.in(50, 700), i * 9 + 7,
+                      r.next() | 0xFF000000u, r.in(0, 300), i * 9, i, i * 9 + 1, i * 9 + 6, i * 9, i * 9);
+        t += b;
+    }
+    t.pop_back();
+    texts.push_back(t);
+    std::size_t steps = 0, bad = 0, ran = 0, all = 0, fran = 0, fall = 0;
+    std::vector<IconPlace> places;        // half of all ids on pages
+    for (int id = 1; id < 65536; id += 2) places.push_back(IconPlace {id, id / 2 % (kMaxPages * kPageCells)});
+    DrawList shown, b;
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        std::vector<Cmd> cmds;
+        std::string err;
+        bool const ok = ops_parse(texts[i].data(), texts[i].size(), cmds, err);
+        if (i == page && !ok) fail("scroll", "the long page: " + err);
+        if (!ok || cmds.empty()) continue;
+        bool huge = false;
+        for (Cmd const& c : cmds)
+            if (c.k == 'W' && !(std::fabs(c.f[2]) <= 9000 && std::fabs(c.f[3]) <= 9000)) huge = true;
+        if (huge) continue;
+        std::vector<Rect> extents;
+        bool const tall = i >= fpage;
+        std::map<int, FontFace> const& fonts = faces[i % kScales];
+        for (int k = 0; k < (tall ? 200 : 12); ++k) {
+            float const y = tall ? float(r.in(-300, 9300)) : float(r.in(-60, 1400)), x = r.p(60) ? 0 : float(r.in(-50, 900));
+            float const f = r.p(50) ? 0 : float(r.in(1, 15)) / 16;
+            Rect const c {x, y + f, x + float(r.in(1, 900)), y + float(r.in(2, 800))};
+            float const ox = float(r.in(-200, 3000)) + (r.p(50) ? 0 : 1 / 3.0f), oy = float(r.in(-200, 2000)) - c.y0;
+            DrawList a;
+            for (DrawList* d : {&a, &b}) {
+                d->clear({c.x0 + ox, c.y0 + oy, c.x1 + ox, c.y1 + oy});
+                d->ox = ox;
+                d->oy = oy;
+            }
+            Ui ua {*g_assets, a, &fonts}, ub {*g_assets, b, &fonts};
+            g_store.places = k % 2 ? &places : nullptr;
+            ops_replay(ua, cmds, &g_store, nullptr);
+            std::size_t const n = ops_replay(ub, cmds, &g_store, nullptr, &extents);
+            if (extents.size() != cmds.size()) fail("scroll", "text " + std::to_string(i) + ": no box for every command");
+            if (k == 0 && n != cmds.size()) fail("scroll", "text " + std::to_string(i) + ": the first build left commands out");
+            if (i == page && k > 0) { ran += n; all += cmds.size(); }
+            if (i >= fpage && i < page && k > 0) { fran += n; fall += cmds.size(); }
+            ++steps;
+            if ((ser_dl(a) != ser_dl(b) || a.order != b.order) && ++bad <= 5)
+                fail("scroll", "text " + std::to_string(i) + " step " + std::to_string(k) + ": " + std::to_string(b.v.size() / 6) + " quads of the commands in the clip, " +
+                     std::to_string(a.v.size() / 6) + " of all of them" + (a.order != b.order ? "; another drawn order" : ""));
+            std::swap(shown, b);
+        }
+    }
+    g_store.places = nullptr;
+    std::printf("  scroll: %u steps, %u differ from the full build; on the long page %u%% of the commands run, on one in a system font %u%%\n",
+                unsigned(steps), unsigned(bad), unsigned(all ? ran * 100 / all : 100), unsigned(fall ? fran * 100 / fall : 100));
+    // an icon unknown at the first build, known at the next one
+    std::vector<Cmd> cmds;
+    std::string err;
+    std::vector<Rect> extents;
+    ops_parse(std::string("I\t10\t20\t32\t4096\tFFFFFFFF"), cmds, err);
+    TextureStore none;
+    DrawList before, after;
+    for (DrawList* d : {&before, &after}) {
+        d->clear({0, 0, 100, 100});
+        Ui ui {*g_assets, *d};
+        ops_replay(ui, cmds, d == &before ? &none : &g_store, nullptr, &extents);
+    }
+    if (!before.v.empty() || after.v.size() != 6) fail("scroll", "an icon that became known after the first build is not drawn");
+    // a font that was not there when the boxes were found
+    ops_parse(std::string("F\t2\t10\t20\tFFFFFFFF\t0\tA"), cmds, err);
+    extents.clear();
+    for (DrawList* d : {&before, &after}) {
+        d->clear({0, 0, 100, 100});
+        std::map<int, FontFace> const empty;
+        Ui ui {*g_assets, *d, d == &before ? &empty : &faces[0]};
+        ops_replay(ui, cmds, &g_store, nullptr, &extents);
+    }
+    if (!before.v.empty() || after.v.size() != 6) fail("scroll", "text in a font opened after the first build is not drawn");
+    if (fran * 5 > fall) fail("scroll", "more than a fifth of a page in a system font is run on a step");
+    if (ran * 2 > all) fail("scroll", "more than half of the long page's commands are run on a step");      // a third are its clip commands
+}
+
 void merge_checks(std::vector<FixState> const& fx) {
     int n = 0;
     std::size_t before = 0, after = 0;
@@ -565,6 +873,39 @@ void merge_checks(std::vector<FixState> const& fx) {
         DrawList m = raw;
         merge_batches(m);
         check_merge(raw, m, "random" + std::to_string(i));
+    }
+    // a list drawn into again after a merge, up to 5 times: each quad still knows its place in the drawn order, and
+    // quads that overlap keep it
+    for (int i = 0; i < 600; ++i) {
+        DrawList raw, m;
+        int const rounds = r.in(2, 5), span = r.in(20, 300);
+        bool bad = false;
+        for (int k = 0; k < rounds && !bad; ++k) {
+            for (int q = r.in(1, 60); q > 0; --q) {
+                int const s = r.in(0, 3);
+                float const x = float(r.in(0, span)), y = float(r.in(0, span)), w = float(r.in(1, 40));
+                std::uint32_t const col = 0xFF000000u + unsigned(raw.v.size());
+                for (DrawList* d : {&raw, &m}) d->quad(s, 0, x, y, x + w, y + 9, 0, 0, w, 9, col);
+            }
+            merge_batches(m, r.p(50));
+            std::size_t const n = raw.v.size() / 6;
+            std::vector<uint32_t> at = m.order;
+            if (at.empty()) for (std::size_t j = 0; j < n; ++j) at.push_back(uint32_t(j));
+            std::vector<std::string> const rb = blocks(raw), mb = blocks(m);
+            std::vector<int> pos(n, -1);
+            bad = at.size() != n || mb.size() != n;
+            for (std::size_t j = 0; j < n && !bad; ++j) {
+                bad = at[j] >= n || pos[at[j]] >= 0 || rb[at[j]] != mb[j];
+                if (!bad) pos[at[j]] = int(j);
+            }
+            if (bad) { fail("merge", "list " + std::to_string(i) + " drawn into and merged " + std::to_string(k + 1) + " times: its order is not the drawn one"); break; }
+            for (std::size_t a = 0; a < n && !bad; ++a)
+                for (std::size_t b = a + 1; b < n && !bad; ++b) {
+                    QBox const p = qbox(raw.v, a), q = qbox(raw.v, b);
+                    bad = p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1 && pos[a] > pos[b];
+                }
+            if (bad) fail("merge", "list " + std::to_string(i) + " drawn into and merged again: overlapping quads swapped");
+        }
     }
     // lists not made of whole quads in order are left as they are
     DrawList odd;
@@ -648,6 +989,7 @@ void num_checks() {
 // ---- nui 1.2.6: the review's fixes in the library's pure functions (check mode, before the records) --
 // Tags: decode (REND-4), sig (REND-2), pic (REND-13), read (HOST-10), clamp (REND-7), title (REND-9),
 // recipe (REND-8), assets (HOST-5), handles (HOST-8). Each has a NUI_FAULT_* in build_build_test.sh.
+// jpeg (1.4.0) has none: its fault would be in stb_image.h itself.
 
 std::string temp_dir() {
     char b[MAX_PATH];
@@ -728,6 +1070,34 @@ void sig_checks(std::string const& dir) {
     if (!image_signature_ok(bmp, sizeof bmp)) fail("sig", "a BMP header (BITMAPINFOHEADER) refused");
     bmp[14] = 41;
     if (image_signature_ok(bmp, sizeof bmp)) fail("sig", "a BMP with an unknown DIB header size accepted");
+}
+
+void jpeg_checks(std::string const& fixtures) {
+    // 1.4.0: a progressive and a baseline JPEG of one picture (make_test_jpegs.py) decode to the pixels stb_image 2.30
+    // gives, the same for both. 2.34 as released skips the last blocks of a progressive scan (see "nui:" in stb_image.h).
+    std::uint64_t const want = 0xf8d9e5ec3c426448ull;      // nc_fnv1a64 of the RGBA bytes
+    for (char const* name : {"prog.jpg", "base.jpg"}) {
+        Picture out;
+        std::string err;
+        std::vector<unsigned char> bytes;
+        std::vector<uint32_t> px;
+        int w = 0, h = 0;
+        if (!TextureStore::prepare(fixtures + "\\" + name, 64, 64, out, err, &bytes) ||
+            !decode_image_mem(bytes.data(), bytes.size(), out.max_w, out.max_h, px, w, h, err) || w != 64 || h != 64) {
+            fail("jpeg", std::string(name) + " did not decode to 64 x 64: " + err);
+            continue;
+        }
+        std::vector<unsigned char> rgba;
+        for (uint32_t c : px)
+            for (int shift : {16, 8, 0, 24}) rgba.push_back((unsigned char)(c >> shift));
+        std::uint64_t const got = nc_fnv1a64(rgba.data(), rgba.size());
+        if (got != want) {
+            char b[160];
+            std::snprintf(b, sizeof b, "%s: the hash of its pixels is %08lx%08lx, not %08lx%08lx", name, (unsigned long)(got >> 32),
+                          (unsigned long)(got & 0xFFFFFFFFu), (unsigned long)(want >> 32), (unsigned long)(want & 0xFFFFFFFFu));
+            fail("jpeg", b);
+        }
+    }
 }
 
 void pic_checks() {
@@ -887,7 +1257,15 @@ void assets_checks(std::string const& install) {
     if (std::memcmp(a.widths, g_assets->widths, 96) != 0 || a.widths_from_game != g_assets->widths_from_game)
         fail("assets", "the cached widths differ from the first load's");
     if (!g_assets->widths_from_game) fail("assets", "the widths did not come from FFXiMain.dll");
+    // the client's own font: its flat capitals fill rows 3 to 13 (this load had no pixels)
+    if (a.base != 14) fail("assets", "the text font's baseline is " + std::to_string(a.base) + ", not 14");
 }
+
+namespace fmt_fix { bool wwrite(std::string const& p, std::vector<unsigned char> const& b); }      // below
+namespace hd_fix {
+bool mkdirs(std::string const& p);
+void rm_tree(std::string const& dir);
+}  // namespace hd_fix
 
 void handles_checks() {
     // HOST-8: stop() (TextureStore::clear) never hands out a handle again
@@ -895,6 +1273,144 @@ void handles_checks() {
     ts.next = 7;
     ts.clear();
     if (ts.next != 7) fail("handles", "clear() restarted texture handles at " + std::to_string(ts.next) + " (old handles alias new pictures)");
+    // an icon DAT that cannot be opened now: no answer that lasts. Asked again after kDatRetryMs, or at once after clear()
+    using namespace hd_fix;
+    std::string const dir = temp_dir() + "icons\\", dat = dir + "ROM\\118\\107.DAT";
+    std::vector<unsigned char> const file(0x2BD + 0x1400 * 3);
+    mkdirs(dir + "ROM\\118\\");
+    for (int by_time = 0; by_time < 2; ++by_time) {
+        DeleteFileW(to_wide(dat).c_str());
+        TextureStore s;
+        s.ffxi = dir;
+        bool unsure = false;
+        if (s.icon_in_dat(0x1001, &unsure) || !unsure) fail("handles", "an icon DAT that is not there: exists, or is not unsure");
+        if (s.icon_exists(0x1001, nullptr) || !s.icons.empty()) fail("handles", "an icon of a DAT that cannot be opened is remembered");
+        if (s.icon_in_dat(0x0E10, &unsure) || !unsure || s.icon_in_dat(0x7F00, &unsure) || unsure) fail("handles", "an id outside every DAT is unsure, or one inside is not");
+        if (!fmt_fix::wwrite(dat, file)) { fail("handles", "cannot write " + dat); return; }
+        if (s.icon_exists(0x1001, nullptr)) fail("handles", "a DAT is opened again at once: one try for every icon of a layer");
+        if (by_time) Sleep(TextureStore::kDatRetryMs + 50);
+        else s.clear();
+        s.ffxi = dir;
+        if (!s.icon_exists(0x1001, nullptr) || !s.icon_exists(0x1002, nullptr) || s.icon_exists(0x1003, nullptr))
+            fail("handles", std::string("the DAT opens again ") + (by_time ? "a second later" : "after clear()") + ": its icons are still not there, or one too many is");
+    }
+    rm_tree(dir);
+}
+
+// The table of icon cells (pages.hpp), as the host drives it, against the rules a layer relies on: random layers
+// come, change and go, pages are lost and given back, and cuts arrive late, out of order or for an icon that has
+// left. After every step each drawn cell must be the icon its layer was built with.
+void pages_checks() {
+    // 1. the edge around a cell: a sample outside the icon reads its nearest edge texel, as CLAMP does
+    uint32_t icon[kIconCell * kIconCell], cell[kCellPx * kCellPx];
+    for (int i = 0; i < kIconCell * kIconCell; ++i) icon[i] = 0xFF000000u + std::uint32_t(i);
+    cell_pixels(icon, cell);
+    int off = 0;
+    for (int y = 0; y < kCellPx; ++y)
+        for (int x = 0; x < kCellPx; ++x)
+            off += cell[y * kCellPx + x] !=
+                   icon[std::min(std::max(y - 1, 0), kIconCell - 1) * kIconCell + std::min(std::max(x - 1, 0), kIconCell - 1)];
+    if (off) fail("pages", std::to_string(off) + " px of a cell are not the icon's nearest texel");
+    for (int c = 0; c < kAllCells; ++c)
+        if (cell_x(c) + kCellPx > kPagePx || cell_y(c) + kCellPx > kPagePx) fail("pages", "cell " + std::to_string(c) + " leaves its page");
+
+    // 2. random runs. shown: what the page's texture has in each cell (0 nothing), as the host's draw_pages fills it
+    Rng r(77);
+    long steps = 0, over = 0, reused = 0, stale = 0;
+    for (int run = 0; run < 24; ++run) {
+        IconPages P;
+        std::vector<IconPlace> layer[4];
+        std::vector<IconJob> jobs;
+        std::vector<int> shown(std::size_t(kAllCells), 0);
+        std::uint64_t next_job = 0;
+        std::uint32_t now = 1000;
+        int const span = run % 3 == 0 ? 700 : run % 3 == 1 ? 2600 : 6000;
+        for (int step = 0; step < 120; ++step, ++steps) {
+            now += std::uint32_t(r.in(0, 3000));
+            int const l = r.in(0, 3), what = r.in(0, 9);
+            if (what < 7) {                                    // a layer sent (or, one in seven, removed)
+                std::set<int> ids;
+                int const first = r.in(1, span), n = what == 0 ? 0 : r.in(1, run % 3 == 2 ? 900 : 260);
+                for (int i = 0; i < n; ++i) ids.insert(r.p(80) ? first + i : r.in(1, span));
+                P.close_gone();
+                PagePlan plan;
+                P.plan(std::vector<int>(ids.begin(), ids.end()), plan);
+                if (plan.places.size() + plan.over.size() != ids.size()) fail("pages", "a plan lost an icon");
+                std::set<int> cells;
+                for (IconPlace const& p : plan.places) {
+                    if (!ids.count(p.id) || !cells.insert(p.cell).second) fail("pages", "two icons of one layer in cell " + std::to_string(p.cell));
+                }
+                if (!plan.over.empty()) {                      // only when nothing is left to take
+                    ++over;
+                    std::set<int> used = cells;
+                    for (auto const& o : layer) for (IconPlace const& p : o) used.insert(p.cell);
+                    if (int(used.size()) != kAllCells) fail("pages", "an icon has no cell and " + std::to_string(kAllCells - int(used.size())) + " are not drawn");
+                }
+                for (IconPlace const& f : plan.fresh) {
+                    reused += shown[std::size_t(f.cell)] != 0;
+                    for (int o = 0; o < 4; ++o)
+                        for (IconPlace const& p : layer[o])
+                            if (p.cell == f.cell) fail("pages", "cell " + std::to_string(f.cell) + " taken while a layer draws it");
+                }
+                std::vector<std::uint64_t> cancel;
+                std::vector<IconJob> need;
+                need.reserve(plan.places.size());
+                cancel.reserve(plan.fresh.size());
+                auto const* const d0 = need.data();
+                auto const* const d1 = cancel.data();
+                P.commit(plan, layer[l], now, next_job, need, cancel);
+                if (need.data() != d0 || cancel.data() != d1) fail("pages", "commit() allocated");
+                layer[l] = plan.places;
+                jobs.insert(jobs.end(), need.begin(), need.end());     // the cancelled ones too: they may be in progress
+            } else if (what == 7) {                            // a device change
+                for (int i = 0; i < kMaxPages; ++i) P.lost(i);
+                std::fill(shown.begin(), shown.end(), 0);
+                std::vector<IconJob> need;
+                P.wanted(need, next_job);
+                jobs.insert(jobs.end(), need.begin(), need.end());
+            }
+            for (int i = 0; i < kMaxPages; ++i)                // the draw: idle pages, clears, some cuts, fills
+                if (P.idle(i, now)) {
+                    if (P.page[i].drawn) fail("pages", "a drawn page is given back");
+                    P.give_back(i);
+                    std::fill(shown.begin() + i * kPageCells, shown.begin() + (i + 1) * kPageCells, 0);
+                }
+            for (int c = 0; c < kAllCells; ++c)
+                if (P.cells[std::size_t(c)].clear) { shown[std::size_t(c)] = 0; P.cells[std::size_t(c)].clear = false; }
+            bool const last = step == 119;
+            for (std::size_t k = last ? jobs.size() : std::size_t(r.in(0, 300)); k > 0 && !jobs.empty(); --k) {
+                std::size_t const at = std::size_t(r.in(0, int(jobs.size()) - 1));
+                IconJob const j = jobs[at];
+                jobs[at] = jobs.back();
+                jobs.pop_back();
+                std::vector<uint32_t> px(std::size_t(kIconCell) * kIconCell, std::uint32_t(j.item));
+                stale += !P.arrived(j.cell, j.id, true, px);
+            }
+            for (int c = 0; c < kAllCells; ++c) {
+                IconPages::Cell& k = P.cells[std::size_t(c)];
+                if (k.state == IconPages::kReady) { shown[std::size_t(c)] = int(k.px[0]); k.state = IconPages::kFilled; k.px.clear(); }
+            }
+            std::set<int> drawn;
+            for (auto const& o : layer)
+                for (IconPlace const& p : o) {
+                    drawn.insert(p.cell);
+                    int const s = shown[std::size_t(p.cell)];
+                    if (P.cells[std::size_t(p.cell)].id != p.id) fail("pages", "a layer's cell went to another icon");
+                    if (s != p.id && (s != 0 || last)) fail("pages", "icon " + std::to_string(p.id) + " shows icon " + std::to_string(s) + " (0 none)");
+                }
+            if (int(drawn.size()) != P.drawn) fail("pages", "drawn cells " + std::to_string(P.drawn) + ", layers draw " + std::to_string(drawn.size()));
+        }
+        for (auto& o : layer) {
+            std::vector<IconJob> need;
+            std::vector<std::uint64_t> cancel;
+            P.commit(PagePlan(), o, now, next_job, need, cancel);
+        }
+        for (int i = 0; i < kMaxPages; ++i)
+            if (P.idle(i, now + kPageIdleMs)) P.give_back(i);
+        if (P.live() != 0) fail("pages", std::to_string(P.live()) + " pages kept with nothing drawn");
+    }
+    if (over == 0 || reused == 0 || stale == 0) fail("pages", "the runs never reached a full table, a reused cell or a late cut");
+    std::printf("  pages: %ld steps, %ld cells reused, %ld late cuts dropped, %ld layers over the last cell\n", steps, reused, stale, over);
 }
 
 // ---- 1.2.10: every texture format the game's own loader takes (ffxi-chronicle issue 10) --------
@@ -1461,6 +1977,7 @@ bool same(std::string const& tag, Assets const& want, Assets const& got) {
         bad = "pieces differ";
     else if (want.log != got.log) bad = "log differs";
     else if (std::memcmp(want.widths, got.widths, sizeof want.widths) != 0) bad = "widths differ";
+    else if (want.base != got.base) bad = "the text font's baseline is " + std::to_string(got.base) + ", not " + std::to_string(want.base);
     else if (std::memcmp(want.title, got.title, sizeof want.title) != 0) bad = "title glyphs differ";
     else if (std::memcmp(want.wtitle, got.wtitle, sizeof want.wtitle) != 0) bad = "window title glyphs differ";
     else {
@@ -1567,6 +2084,15 @@ void hd_checks(std::string const& install, std::string const& dir) {
                 a.load(inst, t, 39542, true);
                 same(tag + ", window type " + std::to_string(t), stock[t], a);
                 ++loads;
+                {   // a plain rectangle is still known as one (the backend fits it), on texels that are white
+                    DrawList dl;
+                    Ui ui {a, dl};
+                    ui.rect(10, 10, 20, 11, 0xFFFFFFFFu);
+                    bool ok = dl.v.size() == 6 && solid_quad(dl.batches[0], dl.v.data());
+                    for (int y = 0; ok && y < 8; ++y)
+                        for (int x = 0; x < 8; ++x) ok = ok && a.atlas[std::size_t(kWhiteY + y) * kAtlasW + kWhiteX + x] == 0xFFFFFFFFu;
+                    if (!ok) fail("hd", tag + ": a plain rectangle is not plain colour in window type " + std::to_string(t));
+                }
                 if (t == 6) {
                     m.load(inst, t, 39542, false);
                     same(tag + ", measured only", stock_m, m);
@@ -1686,6 +2212,250 @@ void hd_checks(std::string const& install, std::string const& dir) {
     }
 }
 
+// ---- what a load reads, holds and reuses ---------------------------------------------------------------
+// The textures above are enlarged without loss, so every block boxed down is of one colour. These are noise, in
+// every format at the game's size and at 2, 4 and 8 times it: each texel of the atlas against a decode and an
+// average written the plain way here, a texel at a time from the whole image.
+namespace load_fix {
+using hd_fix::Bytes;
+
+// texel (x, y) of a w x h image as the client stores it: `px` its pixels, `pal` its palette
+uint32_t plain_texel(unsigned char const* px, unsigned char const* pal, int w, int h, unsigned bits, std::uint32_t fourcc, int x, int y) {
+    auto a8 = [](unsigned a) { return a >= 0x80 ? 255u : a * 2; };
+    if (fourcc) {
+        bool const one = fourcc == 0x44585431;
+        unsigned char const* b = px + (std::size_t(y / 4) * std::size_t(w / 4) + std::size_t(x / 4)) * (one ? 8 : 16);
+        int const j = (y & 3) * 4 + (x & 3);
+        unsigned a = 255;
+        if (fourcc == 0x44585432 || fourcc == 0x44585433) {
+            a = hd_fix::get_bits(b, 4 * j, 4);
+            a = a >= 8 ? 255 : a * 32;
+        } else if (!one) {
+            unsigned const i = hd_fix::get_bits(b, 16 + 3 * j, 3), a0 = b[0], a1 = b[1];
+            if (i < 2) a = b[i];
+            else if (a0 > a1) a = ((8 - i) * a0 + (i - 1) * a1 + 3) / 7;
+            else a = i == 6 ? 0 : i == 7 ? 255 : ((6 - i) * a0 + (i - 1) * a1 + 2) / 5;
+        }
+        if (!one) b += 8;
+        unsigned const c[2] = {unsigned(b[0] | (b[1] << 8)), unsigned(b[2] | (b[3] << 8))};
+        unsigned const i = hd_fix::get_bits(b, 32 + 2 * j, 2);
+        bool const four = !one || c[0] > c[1];
+        if (i == 3 && !four) return 0;
+        unsigned ch[2][3];
+        for (int k = 0; k < 2; ++k) {
+            ch[k][0] = (c[k] >> 11) * 255 / 31;
+            ch[k][1] = ((c[k] >> 5) & 63) * 255 / 63;
+            ch[k][2] = (c[k] & 31) * 255 / 31;
+        }
+        uint32_t v = a;
+        for (int k = 0; k < 3; ++k)
+            v = (v << 8) | (i < 2 ? ch[i][k] : !four ? (ch[0][k] + ch[1][k]) / 2 : (2 * ch[i - 2][k] + ch[3 - i][k] + 1) / 3);
+        return v;
+    }
+    std::size_t const q = std::size_t(h - 1 - y) * std::size_t(w) + std::size_t(x);
+    if (bits == 16) {
+        unsigned const v = px[q * 2] | (px[q * 2 + 1] << 8);
+        return ((v & 0x8000) ? 0xFF000000u : 0u) | (((v >> 10) & 31) * 255 / 31) << 16 | (((v >> 5) & 31) * 255 / 31) << 8 | (v & 31) * 255 / 31;
+    }
+    unsigned char const* e = bits == 4 ? pal + 4 * ((px[q / 2] >> ((q & 1) ? 0 : 4)) & 15) : bits == 8 ? pal + 4 * px[q] : px + q * (bits / 8);
+    return (bits == 24 ? 255u : a8(e[3])) << 24 | uint32_t(e[2]) << 16 | uint32_t(e[1]) << 8 | e[0];
+}
+
+struct Piece { char const* name16; int w, h, ax, ay; };
+Piece const kWin[] = {{"menu    newtex  ", 128, 128, kBodyX, kBodyY}, {"menu    hfr1    ", 32, 32, kHfrX, kHfrY},
+                      {"menu    vfr1    ", 32, 32, kVfrX, kVfrY}, {"menu    corner  ", 32, 32, kCornerX, kCornerY}};
+Piece const kMenu[] = {{"font    moji    ", 1024, 32, kMojiX, kMojiY}, {"menu    gauge   ", 64, 64, kGaugeX, kGaugeY},
+                       {"font    font    ", 256, 256, kFontX, kFontY}, {"menu    menu2fon", 256, 256, kM2fX, kM2fY}};
+
+// one texture chunk of noise with runs of equal, clear and opaque texels in it, as art has them
+Bytes noise(Rng& r, Piece const& p, int s, unsigned bits, std::uint32_t fourcc) {
+    Bytes c = fmt_fix::tex_chunk(p.name16, p.w * s, p.h * s, bits, fourcc);
+    std::size_t const start = 77 + (fourcc ? 8 : 0), pal = bits == 4 ? 64 : bits == 8 ? 1024 : 0;
+    std::size_t const unit = fourcc == 0x44585431 ? 8 : 16;
+    for (std::size_t i = start; i < start + pal; ++i) c[i] = static_cast<unsigned char>(r.next());
+    for (std::size_t i = start + pal; i < c.size(); i += unit) {
+        int const kind = r.in(0, 9);
+        for (std::size_t k = i; k < std::min(i + unit, c.size()); ++k)
+            c[k] = static_cast<unsigned char>(kind == 0 && k >= start + pal + unit ? c[k - unit] : kind == 1 ? 0 : kind == 2 ? 0xFF : r.next());
+        if (unit == 16 && fourcc && kind > 6) std::memset(&c[i], kind == 7 ? 0 : 0xFF, std::min<std::size_t>(8, c.size() - i));
+    }
+    return c;
+}
+
+// the atlas against the plain decode of chunk c; the texels that differ
+int wrong(Assets const& a, Piece const& p, Bytes const& c, int s, unsigned bits, std::uint32_t fourcc) {
+    unsigned char const* const pal = &c[77];
+    unsigned char const* const px = pal + (fourcc ? 8 : bits == 4 ? 64 : bits == 8 ? 1024 : 0);
+    int bad = 0;
+    for (int y = 0; y < p.h; ++y)
+        for (int x = 0; x < p.w; ++x) {
+            std::uint64_t n = std::uint64_t(s) * std::uint64_t(s), sa = 0, w[3] = {}, u[3] = {};
+            uint32_t want = 0;
+            for (int j = 0; j < s * s; ++j) {
+                want = plain_texel(px, pal, p.w * s, p.h * s, bits, fourcc, x * s + j % s, y * s + j / s);
+                sa += want >> 24;
+                for (int k = 0; k < 3; ++k) {
+                    w[k] += std::uint64_t((want >> (8 * k)) & 255) * (want >> 24);
+                    u[k] += (want >> (8 * k)) & 255;
+                }
+            }
+            if (s > 1) {
+                want = uint32_t((sa + n / 2) / n) << 24;
+                for (int k = 0; k < 3; ++k) want |= uint32_t(sa ? (w[k] + sa / 2) / sa : (u[k] + n / 2) / n) << (8 * k);
+            }
+            if (a.atlas[std::size_t(p.ay + y) * kAtlasW + std::size_t(p.ax + x)] != want) ++bad;
+        }
+    return bad;
+}
+
+bool equal(Assets const& a, Assets const& b) {
+    bool ok = a.log == b.log && a.atlas == b.atlas && a.have_window == b.have_window && a.have_moji == b.have_moji && a.have_gauge == b.have_gauge &&
+              a.have_title == b.have_title && a.have_wtitle == b.have_wtitle && std::memcmp(a.widths, b.widths, sizeof a.widths) == 0 &&
+              std::memcmp(a.title, b.title, sizeof a.title) == 0 && std::memcmp(a.wtitle, b.wtitle, sizeof a.wtitle) == 0 &&
+              a.widths_from_game == b.widths_from_game && a.base == b.base && a.frame.size() == b.frame.size();
+    for (std::size_t s = 0; ok && s < a.frame.size(); ++s) {
+        ok = a.frame[s].size() == b.frame[s].size();
+        for (std::size_t k = 0; ok && k < a.frame[s].size(); ++k) ok = hd_fix::same_quad(a.frame[s][k], b.frame[s][k]);
+    }
+    return ok;
+}
+}  // namespace load_fix
+
+void load_checks(std::string const& install, std::string const& dir) {
+    using namespace load_fix;
+    // 1. noise in every format and scale, a menu DAT and a window type of it
+    Bytes const win00 = fmt_fix::win00_chunk(install);
+    Rng r(1202);
+    struct Case { char const* name; unsigned bits; std::uint32_t fourcc; };
+    static Case const kCases[] = {{"DXT1", 0, 0x44585431}, {"DXT3", 0, 0x44585433}, {"DXT5", 0, 0x44585435}, {"4 bit", 4, 0},
+                                  {"8 bit", 8, 0}, {"16 bit", 16, 0}, {"24 bit", 24, 0}, {"32 bit", 32, 0}};
+    std::string const inst = dir + "noise\\";
+    std::size_t temp = 0;
+    int pieces = 0;
+    for (Case const& c : kCases)
+        for (int s : {1, 2, 4, 8}) {
+            std::string const tag = std::string(c.name) + " noise at " + std::to_string(s) + "x";
+            if (!fmt_fix::make_install(inst, win00, 32, 0, true)) { fail("hd", tag + ": cannot write the fixture install"); return; }
+            Bytes win, menu, cs[8];
+            int at[8] = {};
+            for (int i = 0; i < 8; ++i) {
+                Piece const& p = i < 4 ? kWin[i] : kMenu[i - 4];
+                // what fits in a chunk (8 MB) and in the time a test has: the fonts only DXT at 8x, the moji to 2x
+                at[i] = (i == 4 && s > 2) || (i > 5 && s == 8 && !c.fourcc) ? 1 : s;
+                cs[i] = noise(r, p, at[i], c.bits, c.fourcc);
+                Bytes& to = i < 4 ? win : menu;
+                to.insert(to.end(), cs[i].begin(), cs[i].end());
+            }
+            win.insert(win.end(), win00.begin(), win00.end());
+            if (!fmt_fix::wwrite(inst + "ROM\\0\\19.DAT", win) || !fmt_fix::wwrite(inst + "ROM\\119\\51.DAT", menu)) {
+                fail("hd", tag + ": cannot write the DATs");
+                return;
+            }
+            Assets a;
+            a.load(inst, 6, 39542, true);
+            temp = std::max(temp, a.temp_bytes);
+            if (!a.have_window || !a.have_moji || !a.have_gauge || !a.have_wtitle) { fail("hd", tag + ": " + a.log); continue; }
+            for (int i = 0; i < 8; ++i, ++pieces) {
+                Piece const& p = i < 4 ? kWin[i] : kMenu[i - 4];
+                if (int const bad = wrong(a, p, cs[i], at[i], c.bits, c.fourcc))
+                    fail("hd", tag + ": " + std::to_string(bad) + " texels of " + p.name16 + " differ from the plain decode and average");
+            }
+        }
+    if (temp > 400 * 1024) fail("hd", "a load held " + std::to_string(temp / 1024) + " KB for one texture (400: a strip of it, at any scale)");
+    // 2. the menu DAT's part from an earlier load: the same as a load of its own, in every window type
+    Assets have;
+    have.load(install, 6, 39542, true);
+    std::size_t meas = 0, pix = 0, own = 0;
+    for (int t = 1; t <= 8; ++t)
+        for (bool pixels : {false, true}) {
+            Assets a, b;
+            a.load(install, t, 39542, pixels);
+            b.load(install, t, 39542, pixels, &have);
+            if (!equal(a, b)) fail("assets", "window type " + std::to_string(t) + (pixels ? ", pixels" : "") + ": the reused menu part differs: " + b.log);
+            own = std::max(own, a.read_bytes);
+            (pixels ? pix : meas) = std::max(pixels ? pix : meas, b.read_bytes);
+        }
+    std::printf("  load: %d noise pieces equal the plain decode, %u KB held at most; menu DAT and window DAT read: own load %u KB, reusing %u KB, "
+                "without pixels %u KB\n", pieces, unsigned(temp / 1024), unsigned(own / 1024), unsigned(pix / 1024), unsigned(meas / 1024));
+    if (own > 1024 * 1024) fail("assets", "a load read " + std::to_string(own / 1024) + " KB of its DATs (1024: the pieces and the chunk headers)");
+    if (meas > 64 * 1024) fail("assets", "a load that reuses the menu part, without pixels, read " + std::to_string(meas / 1024) + " KB (64: the window DAT)");
+    if (pix > 256 * 1024) fail("assets", "a load that reuses the menu part read " + std::to_string(pix / 1024) + " KB (256: its four textures, the window DAT)");
+    // 3. never from another install, nor from where a piece no longer is
+    hd_fix::Opts o;
+    o.s = 1;
+    std::string why;
+    std::string const moved = dir + "moved\\";
+    if (!hd_fix::write_install(install, moved, o, {6}, false, why)) { fail("assets", "moved: " + why); return; }
+    std::string const menu_path = moved + "ROM\\119\\51.DAT";
+    Bytes dat = file_bytes(dat_of(moved, 39542)), tail;
+    std::vector<Bytes> cs = hd_fix::chunks_of(dat, tail);
+    if (dat_of(moved, 39542) != menu_path || cs.size() < 40) { fail("assets", "moved: the menu DAT is not where this test expects it"); return; }
+    Assets before;
+    before.load(moved, 6, 39542, true);
+    dat.clear();                          // the two fonts' chunks (of one size) change places; another gauge and glyph table
+    std::size_t f1 = 0, f2 = 0;
+    for (std::size_t i = 0; i < cs.size(); ++i) {
+        if (hd_fix::name_at(cs[i], 17, "font    font    ")) f1 = i;
+        if (hd_fix::name_at(cs[i], 17, "menu    menu2fon")) f2 = i;
+    }
+    if (!f1 || !f2 || cs[f1].size() != cs[f2].size()) { fail("assets", "moved: the two fonts' chunks are not of one size"); return; }
+    std::swap(cs[f1], cs[f2]);
+    for (std::size_t i = 0; i < cs.size(); ++i) {
+        if (hd_fix::name_at(cs[i], 17, "menu    gauge   ")) for (std::size_t k = 0x21 + 52; k < cs[i].size(); ++k) cs[i][k] ^= 0x55;
+        if (hd_fix::name_at(cs[i], 16, "font    fontshp ")) cs[i][32 + 1 + 16 * cs[i][32] + 2 + 1 + 16] ^= 1;
+        dat.insert(dat.end(), cs[i].begin(), cs[i].end());
+    }
+    if (!fmt_fix::wwrite(menu_path, dat)) { fail("assets", "moved: cannot write the menu DAT"); return; }
+    Assets fresh, from_other, from_before;
+    fresh.load(moved, 6, 39542, true);
+    from_other.load(moved, 6, 39542, true, &have);
+    from_before.load(moved, 6, 39542, true, &before);
+    if (equal(fresh, have)) fail("assets", "the changed menu DAT loads as the install's own: this check proves nothing");
+    if (!equal(fresh, from_other)) fail("assets", "the menu part of another install was reused");
+    if (!equal(fresh, from_before)) fail("assets", "a menu DAT whose pieces moved was read where they were");
+    // the text font's baseline is the font's: its first row of cells four pixels higher; cells without ink; cells all ink
+    std::size_t moji = cs.size();
+    for (std::size_t i = 0; i < cs.size(); ++i) if (hd_fix::name_at(cs[i], 17, "font    moji    ")) moji = i;
+    std::uint32_t fourcc = 0;
+    if (moji < cs.size()) std::memcpy(&fourcc, &cs[moji][0x21 + 40], 4);
+    std::size_t const strip = 1024 / 4 * (fourcc == 0x44585431 ? 8 : 16), px = 77 + 8;       // four rows, the first of them
+    if (fourcc < 0x44585431 || fourcc > 0x44585435 || cs[moji].size() < px + 4 * strip) { fail("assets", "moved: the text font is not where this test expects it"); return; }
+    Bytes const own_moji = cs[moji];
+    struct { char const* what; int want; } const fonts[] = {{"four pixels higher", 10}, {"without ink", kMojiBase}, {"all ink", kMojiBase}};
+    for (int k = 0; k < 3; ++k) {
+        cs[moji] = own_moji;
+        auto const at = cs[moji].begin() + std::ptrdiff_t(px), end = at + std::ptrdiff_t(4 * strip);
+        if (k == 0) { std::copy(at + std::ptrdiff_t(strip), end, at); std::fill(end - std::ptrdiff_t(strip), end, static_cast<unsigned char>(0)); }
+        else std::fill(at, end, static_cast<unsigned char>(k == 1 ? 0 : 0xFF));
+        dat.clear();
+        for (Bytes const& c : cs) dat.insert(dat.end(), c.begin(), c.end());
+        if (!fmt_fix::wwrite(menu_path, dat)) { fail("assets", "moved: cannot write the menu DAT"); return; }
+        Assets with, without, again;
+        with.load(moved, 6, 39542, true);
+        without.load(moved, 6, 39542, false);
+        again.load(moved, 6, 39542, false, &with);
+        if (!with.have_moji || with.base != fonts[k].want || without.base != fonts[k].want || again.base != fonts[k].want)
+            fail("assets", std::string("the baseline of a text font ") + fonts[k].what + ": " + std::to_string(with.base) + ", without pixels " +
+                 std::to_string(without.base) + ", reused " + std::to_string(again.base) + ", want " + std::to_string(fonts[k].want));
+    }
+    hd_fix::rm_tree(moved);
+    // 4. the widths wherever they are in FFXiMain.dll: across the end of a window the search reads
+    for (std::size_t at : {std::size_t(0), std::size_t(65536 - 111), std::size_t(65536 - 60), std::size_t(65536 - 8), std::size_t(65536), std::size_t(140000)}) {
+        std::string const d = dir + "dll" + std::to_string(at) + "\\";
+        static unsigned char const pat[] = {0x0B, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x07, 0x07, 0x0A, 0x08, 0x0D, 0x0B, 0x05};
+        Bytes dll(at + 16 + 96, 0x0B);
+        std::memcpy(&dll[at], pat, sizeof pat);
+        for (int i = 8; i < 96; ++i) dll[at + 8 + std::size_t(i)] = static_cast<unsigned char>(i + 1);
+        Assets a;
+        if (!fmt_fix::wmkdir(d) || !fmt_fix::wwrite(d + "FFXiMain.dll", dll)) { fail("assets", "cannot write a stand-in FFXiMain.dll"); return; }
+        a.load(d, 6, 39542, false);
+        if (!a.widths_from_game || a.widths[7] != 5 || a.widths[8] != 9 || a.widths[95] != 96)
+            fail("assets", "the widths at byte " + std::to_string(at) + " of FFXiMain.dll were not found");
+        hd_fix::rm_tree(d);
+    }
+    hd_fix::rm_tree(inst);
+}
+
 // test_build hdinstall <install> <out dir> [scale]: the HD copy build_render_test.sh can be pointed at
 int hd_install_main(std::string install, std::string out, int s) {
     if (install.back() != '\\') install += '\\';
@@ -1702,12 +2472,13 @@ int hd_install_main(std::string install, std::string out, int s) {
     return 0;
 }
 
-void review_checks(std::string const& install) {
+void review_checks(std::string const& install, std::string const& fixtures) {
     std::string const dir = temp_dir();
     int const f0 = g_fail;
     assets_checks(install);               // first: the loads below read other install folders
     decode_checks(dir);
     sig_checks(dir);
+    jpeg_checks(fixtures);
     pic_checks();
     read_checks(dir);
     clamp_checks();
@@ -1715,11 +2486,21 @@ void review_checks(std::string const& install) {
     recipe_checks(install, dir);
     format_checks(install, dir);
     hd_checks(install, dir);
+    load_checks(install, dir);
     handles_checks();
-    std::printf("  review checks (decode sig pic read clamp title recipe assets fmt hd handles): %d failed\n", g_fail - f0);
+    pages_checks();
+    std::printf("  review checks (decode sig jpeg pic read clamp title recipe assets fmt hd handles pages): %d failed\n", g_fail - f0);
 }
 
 #endif
+
+}  // namespace
+
+#ifdef NUI_HAVE_REVIEW_CHECKS
+#include "font_checks.hpp"
+#endif
+
+namespace {
 
 // ---- bench ---------------------------------------------------------------------------------------------
 double median(std::vector<double> v) {
@@ -1841,7 +2622,8 @@ int main(int argc, char** argv) {
     if (!s.f) { std::printf("test_build: cannot open %s\n", argv[4]); return 2; }
     double const t0 = qpc_us();
 #ifdef NUI_HAVE_REVIEW_CHECKS
-    if (!s.writing) review_checks(install);
+    if (!s.writing) font_checks::run(fix);
+    if (!s.writing) review_checks(install, fix);
 #endif
     records(s, fx);
     if (!s.writing) {
@@ -1857,6 +2639,9 @@ int main(int argc, char** argv) {
         return 2;
 #else
         merge_checks(fx);
+        order_checks();
+        scroll_checks(fx, fix);
+        merge_thread_checks(fx);
         num_checks();
 #endif
     }

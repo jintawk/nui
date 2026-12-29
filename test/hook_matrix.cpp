@@ -9,9 +9,17 @@
 // self-test can require that a deliberately broken build is caught by the check aimed at it.
 //
 // The modules (hook_mod.cpp variants, in <module dir>):
-//   mod_a1 mod_b1 mod_c1   rev 1, names a b c          mod_b2 mod_c3   rev 2, rev 3 (simulated newer)
-//   mod_s1   rev 1, cannot find the wrapper itself    mod_d1   rev 1, DllMain does not unregister
+//   mod_a3 mod_b3 mod_c3   this header (rev 3), names a b c, order 0
+//   mod_m3 mod_o3 mod_p3   this header, orders -10, 5, 5
+//   mod_s3   this header, cannot find the wrapper itself    mod_d3   this header, DllMain does not unregister
+//   mod_a1 mod_b1 mod_c1   revision 1 as it shipped (uihook_rev1/), orders 7, -3, 0
+//   mod_s1 mod_d1          revision 1 as it shipped, as s3 and d3
+//   mod_n2   revision 2: the third-party build's rule in a dispatcher of its own, order -4
+//   mod_r4   this header claiming rev 4 (a newer one than ours), order 2
 //   mod_x0   built from the frozen pre-release ABI 1 header
+//
+// Every frame's draw order is checked against the driver's rule: by slot when it is of revision 1, by
+// order and then slot from revision 2 on. A frame does not depend on which of 2, 3 and 4 drives.
 //
 // patch (review HOOK-1): a module's site write flips 8 bytes between the wrapper's original start and
 // the patch 200,000 times each way while another thread reads them: no read may see a mix of the two.
@@ -73,11 +81,17 @@ using fn_void = void(__cdecl*)();
 using fn_ptr = void*(__cdecl*)();
 using fn_int = int(__cdecl*)();
 using fn_str = char const*(__cdecl*)();
+using fn_extra = int(__cdecl*)(int, long);
+using fn_drop = void(__cdecl*)(int);
+using fn_order = void(__cdecl*)(int, long);
+using fn_dispatch = void(__cdecl*)(void*);
 using fn_write8 = int(__cdecl*)(void*, unsigned char const*, unsigned char const*);
 
 struct Mod {
     char const* key;
     int rev;            // 0 = ABI 1
+    long order0;        // the order it registers with (build_test.sh)
+    long order;         // the order it has now
     std::string path, base;
     HMODULE h = nullptr;
     fn_start start = nullptr;
@@ -86,6 +100,9 @@ struct Mod {
     fn_int slot = nullptr, state = nullptr;
     fn_str layout = nullptr;
     fn_write8 write8 = nullptr;
+    fn_extra extra = nullptr;
+    fn_drop drop = nullptr;
+    fn_order set_order = nullptr;
     bool live = false;  // started successfully, not stopped, still loaded
     int slot_no = -1;
     bool layout_checked = false;
@@ -96,15 +113,18 @@ std::vector<Mod> g_mods;
 std::string g_layout_file;
 
 struct Rec { int calls; void* renderer; void* device; std::uint32_t seq; };
-Rec g_rec[16];
+Rec g_rec[64];               // by tag: a module's index, or 32.. for the extra clients of `full`
+void (*g_on_draw)(int tag) = nullptr;    // a scenario's action inside a client's draw
+char const* g_order_tag = "order";       // the tag a wrong draw order fails with
 
 void __cdecl sink(int tag, void* renderer, void* device) {
-    if (tag < 0 || tag >= 16) return;
+    if (tag < 0 || tag >= 64) return;
     Rec& r = g_rec[tag];
     ++r.calls;
     r.renderer = renderer;
     r.device = device;
     r.seq = g_seq++;
+    if (g_on_draw) g_on_draw(tag);
 }
 
 int idx(char const* key) {
@@ -165,6 +185,9 @@ bool load(Mod& m) {
     m.state = bind<fn_int>(m.h, "m_state");
     m.layout = bind<fn_str>(m.h, "m_layout");
     m.write8 = bind<fn_write8>(m.h, "m_write8");
+    m.extra = bind<fn_extra>(m.h, "m_extra");
+    m.drop = bind<fn_drop>(m.h, "m_drop");
+    m.set_order = bind<fn_order>(m.h, "m_set_order");
     MEMORY_BASIC_INFORMATION r {};
     VirtualQuery(m.h, &r, sizeof(r));
     auto const* dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(m.h);
@@ -255,11 +278,35 @@ bool verify_owner() {
     return true;
 }
 
+// The live v2 modules in the order the driver must draw them (revision 1: by slot; later: by order, then slot).
+std::vector<Mod const*> wanted_order() {
+    std::vector<Mod const*> v;
+    int maxrev = 0;
+    for (Mod const& m : g_mods)
+        if (m.live && m.rev > 0) { v.push_back(&m); maxrev = std::max(maxrev, m.rev); }
+    std::sort(v.begin(), v.end(), [maxrev](Mod const* a, Mod const* b) {
+        if (maxrev > 1 && a->order != b->order) return a->order < b->order;
+        return a->slot_no < b->slot_no;
+    });
+    return v;
+}
+
+void check_order(std::vector<Mod const*> const& want) {
+    std::string names;
+    for (Mod const* m : want) names += std::string(names.empty() ? "" : " ") + m->key + "(" + std::to_string(m->order) + ")";
+    for (std::size_t i = 1; i < want.size(); ++i) {
+        Mod const *a = want[i - 1], *b = want[i];
+        check(a->order == b->order ? "ties" : g_order_tag,
+              g_rec[idx(a->key)].seq < g_rec[idx(b->key)].seq, "%s was drawn after %s, want %s", a->key, b->key, names.c_str());
+    }
+}
+
 bool frame(char const* step) {
     ctx("%s", step);
     if (!verify_owner()) return false;
     UiBus* b = bus();
     LONG const d0 = b ? b->dispatches : 0;
+    std::vector<Mod const*> const want = wanted_order();
     for (Rec& r : g_rec) r = Rec {};
     g_wrong_slot = 0;
     Regs const r = run(g_site);
@@ -283,6 +330,7 @@ bool frame(char const* step) {
             check("draw", c.calls == 0, "%s is not live but was drawn %d times", m.key, c.calls);
         }
     }
+    check_order(want);
     if (b && b->hook_installed) {
         check("clients", uihook_active_clients(b) == nlive2, "%d active clients on the bus, %d live v2 modules",
               uihook_active_clients(b), nlive2);
@@ -304,6 +352,10 @@ bool start(char const* key, int want) {   // want: 1 = a slot, else the exact co
             return false;
         m.live = true;
         m.slot_no = r;
+        m.order = m.order0;
+        if (m.rev > 0)
+            check("setup", bus()->clients[r].order == m.order0, "%s registered with order %ld, want %ld", key,
+                  bus()->clients[r].order, m.order0);
     } else {
         check(want == UIHOOK_JOIN_BLOCKED ? "abi1" : "join", r == want, "%s start returned %d, want %d (status \"%s\")",
               key, r, want, bus() ? bus()->status : "no bus");
@@ -349,7 +401,7 @@ bool site_bytes_are(unsigned char const* want) { return std::memcmp(reinterpret_
 
 // first: the first patch and the ABI 2 mapping
 void sc_first() {
-    if (!start("a1", 1)) return;
+    if (!start("a3", 1)) return;
     UiBus* b = bus();
     ctx("after the first start");
     if (!check("install", b != nullptr, "no v2 mapping")) return;
@@ -363,42 +415,42 @@ void sc_first() {
     check("install", reinterpret_cast<std::uintptr_t>(b->dispatch_ptr) == reinterpret_cast<std::uintptr_t>(b->block)
                          && std::memcmp(b->block + uihook_detail::kThunkAt, want, sizeof(want)) == 0,
           "thunk bytes differ");
-    check("install", std::strstr(b->status, "hook installed") && std::strstr(b->status, "by a (rev 1)"),
+    check("install", std::strstr(b->status, "hook installed") && std::strstr(b->status, "by a (rev 3)"),
           "status \"%s\"", b->status);
     check("abi", b->abi_version == 2 && b->size == sizeof(UiBus), "abi %lu size %lu", b->abi_version, b->size);
     MEMORY_BASIC_INFORMATION r {};
     VirtualQuery(b, &r, sizeof(r));
     check("abi", r.RegionSize == UIHOOK_MAP_BYTES, "mapping view is %lu bytes", (unsigned long)r.RegionSize);
     check("abi", v1bus() == nullptr, "a v1 mapping exists");
-    check("state", g_mods[idx("a1")].state() == UIHOOK_LIVE, "state %d", g_mods[idx("a1")].state());
+    check("state", g_mods[idx("a3")].state() == UIHOOK_LIVE, "state %d", g_mods[idx("a3")].state());
     char line[256];
     uihook_describe(b, line, sizeof(line));
-    check("status", std::strstr(line, "1 clients: a r1 (drives)") != nullptr, "describe \"%s\"", line);
+    check("status", std::strstr(line, "1 clients: a r3 (drives)") != nullptr, "describe \"%s\"", line);
     std::string const want_layout = normalise(read_file(g_layout_file));
     char host_layout[4096];
     uihook_layout_text(host_layout, sizeof(host_layout));
     check("layout", !want_layout.empty() && want_layout == normalise(host_layout),
           "the canonical header's layout differs from layout_uihook.txt: %s",
           first_diff(want_layout, normalise(host_layout)).c_str());
-    if (!frame("a1 alone")) return;
+    if (!frame("a3 alone")) return;
     // a sig-blind module joins at once when the hook is already there; the register lock is held by
     // a thread that is gone (a stale token): it is broken after about 50 ms, not waited on forever
     InterlockedExchange(&b->reg_lock, 0x7FFFFFF0);
     DWORD const t0 = GetTickCount();
-    if (!start("s1", 1)) return;
+    if (!start("s3", 1)) return;
     DWORD const waited = GetTickCount() - t0;
     ctx("stale register lock");
     check("lock", b->lock_breaks == 1 && b->reg_lock == 0 && waited < 2000, "lock_breaks %ld reg_lock %08lx, waited %lu ms",
           b->lock_breaks, b->reg_lock, (unsigned long)waited);
-    if (!frame("a1 + s1 (joined at once)")) return;
+    if (!frame("a3 + s3 (joined at once)")) return;
     uihook_describe(b, line, sizeof(line));
-    check("status", std::strstr(line, "2 clients: a r1 (drives), s r1") != nullptr, "describe \"%s\"", line);
-    unload("s1");
-    if (!frame("s1 unloaded without stop")) return;
-    stop("a1");
-    if (!frame("a1 stopped")) return;
-    unload("a1");
-    frame("a1 unloaded");
+    check("status", std::strstr(line, "2 clients: a r3 (drives), s r3") != nullptr, "describe \"%s\"", line);
+    unload("s3");
+    if (!frame("s3 unloaded without stop")) return;
+    stop("a3");
+    if (!frame("a3 stopped")) return;
+    unload("a3");
+    frame("a3 unloaded");
     ctx("end");
     check("install", b->installs == 1 && b->handovers >= 2, "installs %ld handovers %ld", b->installs, b->handovers);
 }
@@ -477,20 +529,20 @@ void sc_sigblind() {
     check("status", std::strncmp(line, "waiting: ", 9) == 0, "describe \"%s\"", line);
     if (!frame("s1 waiting: pass-through")) return;
     if (!start("s1", UIHOOK_JOIN_RETRY)) return;          // the slow-timer retry, still nothing
-    if (!start("b2", 1)) return;                          // the newer module knows the wrapper
-    if (!frame("b2 patched, s1 not yet retried")) return;
+    if (!start("o3", 1)) return;                          // the newer module knows the wrapper
+    if (!frame("o3 patched, s1 not yet retried")) return;
     if (!start("s1", 1)) return;                          // the retry joins
-    if (!frame("s1 joined b2's hook")) return;
-    stop("b2");
-    if (!frame("b2 stopped: s1 drives")) return;
-    unload("b2");
-    if (!frame("b2 unloaded")) return;
-    if (!start("b2", 1)) return;
-    if (!frame("b2 back: takes the frame from s1")) return;
+    if (!frame("s1 joined o3's hook")) return;
+    stop("o3");
+    if (!frame("o3 stopped: s1 drives")) return;
+    unload("o3");
+    if (!frame("o3 unloaded")) return;
+    if (!start("o3", 1)) return;
+    if (!frame("o3 back: takes the frame from s1")) return;
     unload("s1");
     if (!frame("s1 unloaded without stop")) return;
-    stop("b2");
-    unload("b2");
+    stop("o3");
+    unload("o3");
     frame("all gone");
 }
 
@@ -503,11 +555,11 @@ void sc_abi1_first() {
     unsigned char after[16];
     std::memcpy(after, reinterpret_cast<void const*>(g_site), 16);
     if (!frame("x0 alone")) return;
-    if (!start("a1", UIHOOK_JOIN_BLOCKED)) return;
+    if (!start("a3", UIHOOK_JOIN_BLOCKED)) return;
     UiBus* b = bus();
-    ctx("a1 refused");
+    ctx("a3 refused");
     if (!check("abi1", b != nullptr, "no v2 bus")) return;
-    check("abi1", g_mods[idx("a1")].state() == UIHOOK_BLOCKED, "state %d, want BLOCKED", g_mods[idx("a1")].state());
+    check("abi1", g_mods[idx("a3")].state() == UIHOOK_BLOCKED, "state %d, want BLOCKED", g_mods[idx("a3")].state());
     check("abi1", std::strstr(b->status, "ABI 1") != nullptr, "status \"%s\"", b->status);
     check("abi1", b->installs == 0 && b->hook_installed == 0 && b->blocked == 1 && b->foreign_site == g_site,
           "v2 installs %ld blocked %ld foreign %08lx", b->installs, b->blocked, (unsigned long)b->foreign_site);
@@ -515,24 +567,24 @@ void sc_abi1_first() {
     char line[256];
     uihook_describe(b, line, sizeof(line));
     check("status", std::strncmp(line, "blocked: ", 9) == 0, "describe \"%s\"", line);
-    if (!frame("x0 drawn, a1 not")) return;
-    if (!start("a1", UIHOOK_JOIN_BLOCKED)) return;         // retry: still blocked
-    if (!start("b2", UIHOOK_JOIN_BLOCKED)) return;         // a newer revision too
-    if (!frame("x0 drawn, a1 and b2 refused")) return;
+    if (!frame("x0 drawn, a3 not")) return;
+    if (!start("a3", UIHOOK_JOIN_BLOCKED)) return;         // retry: still blocked
+    if (!start("r4", UIHOOK_JOIN_BLOCKED)) return;         // a newer revision too
+    if (!frame("x0 drawn, a3 and r4 refused")) return;
     stop("x0");
     if (!frame("x0 stopped")) return;
     unload("x0");
     if (!frame("x0 unloaded: its patch stays")) return;
-    if (!start("a1", UIHOOK_JOIN_BLOCKED)) return;
+    if (!start("a3", UIHOOK_JOIN_BLOCKED)) return;
     ctx("end");
     check("abi1", b->installs == 0 && site_bytes_are(after), "UiHook 2 patched after all");
-    unload("a1");
-    unload("b2");
+    unload("a3");
+    unload("r4");
 }
 
 // abi1_after: UiHook 2 patched first; a pre-release module loading later changes nothing
 void sc_abi1_after() {
-    if (!start("a1", 1)) return;
+    if (!start("a3", 1)) return;
     unsigned char after[16];
     std::memcpy(after, reinterpret_cast<void const*>(g_site), 16);
     if (!start("x0", -1)) return;
@@ -540,18 +592,18 @@ void sc_abi1_after() {
     V1Prefix const* v1 = v1bus();
     check("abi1", v1 && v1->installs == 0, "the ABI 1 module patched");
     check("abi1", site_bytes_are(after) && bus()->installs == 1, "the wrapper changed");
-    if (!frame("a1 drawn, x0 not")) return;
+    if (!frame("a3 drawn, x0 not")) return;
     unload("x0");
-    stop("a1");
-    unload("a1");
+    stop("a3");
+    unload("a3");
     frame("all gone");
 }
 
 // dead: a module unloaded without its DllMain unregistering
-void sc_dead() {
-    if (!start("a1", 1) || !start("d1", 1)) return;
-    if (!frame("a1 + d1")) return;
-    Mod& d = g_mods[idx("d1")];
+void sc_dead(char const* dk) {      // dk: the module that dies, of this header or of revision 1
+    if (!start("a3", 1) || !start(dk, 1)) return;
+    if (!frame("a3 + dk")) return;
+    Mod& d = g_mods[idx(dk)];
     int const dslot = d.slot_no;
     g_dead_lo = d.lo;
     g_dead_hi = d.hi;
@@ -560,24 +612,24 @@ void sc_dead() {
     d.live = false;
     d.slot_no = -1;
     UiBus* b = bus();
-    ctx("d1 freed without unregistering");
+    ctx("dk freed without unregistering");
     check("setup", GetModuleHandleA(d.base.c_str()) == nullptr && b->clients[dslot].occupied == 2,
-          "d1 still loaded, or its record went away");
+          "dk still loaded, or its record went away");
     LONG const rec0 = b->reclaimed;
-    if (!frame("a1 drives past d1's dead record")) return;
+    if (!frame("a3 drives past dk's dead record")) return;
     ctx("after the frame");
     check("liveness", b->reclaimed == rec0 + 1 && b->clients[dslot].occupied == 0, "reclaimed %ld, slot %d occupied %ld",
           b->reclaimed, dslot, b->clients[dslot].occupied);
-    if (!start("b1", 1)) return;
-    check("liveness", g_mods[idx("b1")].slot_no == dslot, "b1 got slot %d, the freed one was %d", g_mods[idx("b1")].slot_no, dslot);
-    if (!frame("b1 in d1's old slot")) return;
-    stop("a1");
-    unload("a1");
-    unload("b1");
+    if (!start("b3", 1)) return;
+    check("liveness", g_mods[idx("b3")].slot_no == dslot, "b3 got slot %d, the freed one was %d", g_mods[idx("b3")].slot_no, dslot);
+    if (!frame("b3 in dk's old slot")) return;
+    stop("a3");
+    unload("a3");
+    unload("b3");
     if (!frame("all gone")) return;
 
     // the owner dies without unregistering: the next register repairs the frame before any frame runs
-    if (!start("d1", 1)) return;
+    if (!start(dk, 1)) return;
     g_dead_lo = d.lo;
     g_dead_hi = d.hi;
     int const dslot2 = d.slot_no;
@@ -585,15 +637,15 @@ void sc_dead() {
     d.h = nullptr;
     d.live = false;
     d.slot_no = -1;
-    if (!start("a1", 1)) return;
-    std::printf("  dead: a1 mapped at the dead owner's old base: %s\n", g_mods[idx("a1")].lo == g_dead_lo ? "yes" : "no");
-    ctx("a1 registered after the owner died");
-    check("repair", *b->dispatch_ptr == g_mods[idx("a1")].dispatcher(), "the dead owner still drives");
-    if (!frame("a1 repaired the frame")) return;
+    if (!start("a3", 1)) return;
+    std::printf("  dead: a3 mapped at the dead owner's old base: %s\n", g_mods[idx("a3")].lo == g_dead_lo ? "yes" : "no");
+    ctx("a3 registered after the owner died");
+    check("repair", *b->dispatch_ptr == g_mods[idx("a3")].dispatcher(), "the dead owner still drives");
+    if (!frame("a3 repaired the frame")) return;
     check("liveness", b->clients[dslot2].occupied == 0 && uihook_active_clients(b) == 1,
           "the dead owner's record was not reclaimed");
-    stop("a1");
-    unload("a1");
+    stop("a3");
+    unload("a3");
     frame("all gone again");
 }
 
@@ -610,7 +662,7 @@ DWORD WINAPI patch_reader(void*) {
     return 0;
 }
 void sc_patch() {
-    Mod& m = g_mods[idx("a1")];
+    Mod& m = g_mods[idx("a3")];
     if (!m.h && !load(m)) return;
     ctx("site write");
     auto* buf = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
@@ -653,8 +705,8 @@ DWORD WINAPI drain_frames(void*) {
     return 0;
 }
 void sc_drain() {
-    if (!start("a1", 1) || !start("b1", 1)) return;
-    if (!frame("a1 drives, b1 joined")) return;
+    if (!start("a3", 1) || !start("b3", 1)) return;
+    if (!frame("a3 drives, b3 joined")) return;
     UiBus* b = bus();
     LONG const d0 = b->dispatches;
     g_drain_run = 1;
@@ -663,27 +715,251 @@ void sc_drain() {
     while (th && b->dispatches - d0 < 5 && GetTickCount() - w0 < 5000) Sleep(1);
     ctx("frames on a render thread");
     if (!check("setup", th && b->dispatches - d0 >= 5, "the frame thread did not run")) { g_drain_run = 0; return; }
-    // the driver leaves: the frame goes to b1, and stop() returns once it moved on twice
+    // the driver leaves: the frame goes to b3, and stop() returns once it moved on twice
     LONG const d1 = b->dispatches;
-    stop("a1");
+    stop("a3");
     LONG const moved = b->dispatches - d1;
     check("drain", moved >= 2, "the driver's stop() returned after %ld dispatcher entries, want 2 (the render thread may still be in its code)", moved);
-    check("drain", *b->dispatch_ptr == g_mods[idx("b1")].dispatcher(), "b1 does not drive after a1 left");
+    check("drain", *b->dispatch_ptr == g_mods[idx("b3")].dispatcher(), "b3 does not drive after a3 left");
     // the last driver leaves: nobody to hand to, so the whole drain time passes
     DWORD const t0 = GetTickCount();
-    stop("b1");
+    stop("b3");
     DWORD const waited = GetTickCount() - t0;
     check("drain", waited >= 50 && waited < 2000, "the last driver's stop() returned after %lu ms, want the drain time", (unsigned long)waited);
     g_drain_run = 0;
     if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     std::printf("  drain: the hand-over waited for %ld entries, the last driver %lu ms\n", moved, (unsigned long)waited);
+    unload("a3");
+    unload("b3");
+    frame("all gone");
+}
+
+// handback: two revision 1 modules whose orders contradict their slots, while newer ones come and go. Each
+// frame() checks the driver's rule: by slot under a1/b1, by order while a revision 2, 3 or 4 is loaded.
+void sc_handback() {
+    if (!start("a1", 1) || !start("b1", 1)) return;
+    if (!frame("revision 1 only: by slot")) return;
+    struct { char const *key; bool load; char const* what; } const steps[] = {
+        {"o3", true, "3 joined"}, {"o3", false, "3 left: by slot again"},
+        {"n2", true, "2 joined"}, {"o3", true, "3 joined beside 2"}, {"n2", false, "2 left"},
+        {"n2", true, "2 back beside 3"}, {"o3", false, "3 left: 2 drives"}, {"o3", true, "3 takes it from 2"},
+        {"r4", true, "4 takes it from 3"}, {"m3", true, "a second 3"}, {"o3", false, "one 3 left under 4"},
+        {"r4", false, "4 left: 3 drives"}, {"m3", false, "3 left: 2 drives"}, {"n2", false, "2 left: by slot again"},
+    };
+    for (int pass = 0; pass < 2; ++pass)            // leaving by stop(), then by FreeLibrary alone
+        for (auto const& s : steps) {
+            if (s.load) { if (!start(s.key, 1)) return; }
+            else {
+                if (pass == 0) stop(s.key);
+                unload(s.key);
+            }
+            if (!frame(s.what)) return;
+        }
     unload("a1");
+    if (!frame("b1 alone")) return;
     unload("b1");
     frame("all gone");
 }
 
+// live: orders changed while running, by the client and from outside; extremes; changes inside a frame
+void set_from_outside(char const* key, long order) {       // as a manager module does: a store on the bus
+    Mod& m = g_mods[idx(key)];
+    InterlockedExchange(&bus()->clients[m.slot_no].order, order);
+    m.order = order;
+}
+void set_own(char const* key, long order) {
+    Mod& m = g_mods[idx(key)];
+    m.set_order(m.slot_no, order);
+    ctx("%s sets its order to %ld", key, order);
+    check("setorder", bus()->clients[m.slot_no].order == order, "the bus says %ld", bus()->clients[m.slot_no].order);
+    m.order = order;
+}
+int g_first_drawn = -1, g_second = -1;
+void sc_live() {
+    if (!start("o3", 1) || !start("m3", 1) || !start("a1", 1) || !start("n2", 1)) return;
+    if (!frame("as registered")) return;
+    g_order_tag = "live";
+    set_own("m3", 20);
+    if (!frame("m3 to the top")) return;
+    set_own("m3", -20);
+    if (!frame("m3 to the bottom")) return;
+    set_from_outside("a1", -50);
+    if (!frame("a revision 1 client moved from outside")) return;
+    for (char const* k : {"o3", "m3", "a1", "n2"}) set_from_outside(k, -3);
+    if (!frame("all equal: by slot")) return;
+
+    g_order_tag = "extreme";
+    long const lo = -2147483647L - 1, hi = 2147483647L;
+    long const ex[][4] = {{hi, lo, 0, -1}, {lo, hi, -1, 0}, {-1, 1, lo, hi}, {1, 0, hi, lo}, {hi, -2, lo, 2}};
+    for (auto const& e : ex) {
+        set_from_outside("o3", e[0]);
+        set_from_outside("m3", e[1]);
+        set_from_outside("a1", e[2]);
+        set_from_outside("n2", e[3]);
+        if (!frame("extreme orders")) return;
+    }
+
+    // a module may only change its own slot through the call
+    UiBus* b = bus();
+    ctx("m3 asks for a1's slot");
+    LONG const a1_slot = g_mods[idx("a1")].slot_no;
+    long const before = b->clients[a1_slot].order;
+    for (int s : {static_cast<int>(a1_slot), -1, UIHOOK_MAX_CLIENTS}) g_mods[idx("m3")].set_order(s, 777);
+    check("setorder", b->clients[a1_slot].order == before, "a1's order became %ld", b->clients[a1_slot].order);
+
+    // inside a frame: a new order counts from the next one, a client disabled before its turn is not drawn
+    g_order_tag = "midframe";
+    set_from_outside("o3", 1);
+    set_from_outside("m3", 2);
+    set_from_outside("a1", 3);
+    set_from_outside("n2", 4);
+    g_first_drawn = idx("o3");
+    g_second = g_mods[idx("n2")].slot_no;
+    g_on_draw = [](int tag) {
+        if (tag == g_first_drawn) InterlockedExchange(&bus()->clients[g_second].order, -9);
+    };
+    if (!frame("o3's draw moves n2 below it: not in this frame")) return;
+    g_on_draw = nullptr;
+    g_mods[idx("n2")].order = -9;
+    if (!frame("the frame after")) return;
+    g_second = g_mods[idx("m3")].slot_no;
+    g_on_draw = [](int tag) {
+        if (tag == g_first_drawn) uihook_set_enabled(bus(), g_second, false);
+    };
+    ctx("o3's draw disables m3");
+    for (Rec& r : g_rec) r = Rec {};
+    run(g_site);
+    g_on_draw = nullptr;
+    check("midframe", g_rec[idx("o3")].calls == 1 && g_rec[idx("m3")].calls == 0 && g_rec[idx("a1")].calls == 1 && g_rec[idx("n2")].calls == 1,
+          "drawn o3 %d m3 %d a1 %d n2 %d times, want 1 0 1 1", g_rec[idx("o3")].calls, g_rec[idx("m3")].calls,
+          g_rec[idx("a1")].calls, g_rec[idx("n2")].calls);
+    g_on_draw = [](int tag) {
+        if (tag == g_first_drawn) uihook_set_enabled(bus(), g_second, true);
+    };
+    ctx("o3's draw enables m3");
+    for (Rec& r : g_rec) r = Rec {};
+    run(g_site);
+    g_on_draw = nullptr;
+    check("midframe", g_rec[idx("o3")].calls == 1 && g_rec[idx("m3")].calls == 0, "m3 drawn %d times in the frame that enabled it",
+          g_rec[idx("m3")].calls);
+    if (!frame("m3 enabled again, in its place")) return;
+
+    // the frame is counted while it is drawn, and no longer once the draws have returned
+    static LONG inside;
+    inside = 0;
+    g_on_draw = [](int) { inside = InterlockedCompareExchange(&bus()->in_flight, 0, 0); };
+    ctx("in_flight");
+    run(g_site);
+    g_on_draw = nullptr;
+    LONG const after = InterlockedCompareExchange(&bus()->in_flight, 0, 0);
+    check("counted", inside == 1 && after == 0, "in_flight is %ld during a draw and %ld after the frame, want 1 and 0", inside, after);
+
+    // m3 leaves during the frame, before its turn, and p3 gets its slot: p3 is drawn from the next frame on, not now in
+    // m3's place (all in one draw, on the render thread, so nothing here depends on time)
+    g_second = g_mods[idx("m3")].slot_no;
+    if (!load(g_mods[idx("p3")])) return;
+    g_on_draw = [](int tag) {
+        if (tag != g_first_drawn) return;
+        g_mods[idx("m3")].drop(int(g_second));
+        g_mods[idx("m3")].live = false;
+        start("p3", 1);
+    };
+    for (Rec& r : g_rec) r = Rec {};
+    run(g_site);
+    g_on_draw = nullptr;
+    ctx("o3's draw gives m3's slot to p3");
+    check("midframe", g_mods[idx("p3")].slot_no == g_second, "p3 got slot %d, want m3's %ld", g_mods[idx("p3")].slot_no, long(g_second));
+    check("midframe", g_rec[idx("o3")].calls == 1 && g_rec[idx("m3")].calls == 0 && g_rec[idx("p3")].calls == 0 && g_rec[idx("a1")].calls == 1,
+          "drawn o3 %d m3 %d p3 %d a1 %d times, want 1 0 0 1", g_rec[idx("o3")].calls, g_rec[idx("m3")].calls, g_rec[idx("p3")].calls,
+          g_rec[idx("a1")].calls);
+    if (!frame("p3 in the frame after")) return;
+    unload("p3");
+    stop("m3");
+    if (!start("m3", 1)) return;
+    if (!frame("m3 back in its slot")) return;
+
+    // a client that leaves takes its order with it: back, it has the one it registers with
+    g_order_tag = "order";
+    stop("m3");
+    if (!frame("m3 stopped")) return;
+    if (!start("m3", 1)) return;
+    if (!frame("m3 back with its own order")) return;
+    for (char const* k : {"o3", "n2", "m3", "a1"}) {
+        unload(k);
+        if (!frame("leaving one by one")) return;
+    }
+}
+
+// full: all 32 slots, random orders (ties, negatives, extremes) and random disabled clients; revision 3's
+// frame against a reference, and against revision 2's dispatcher called on the same table
+void sc_full() {
+    if (!start("n2", 1) || !start("o3", 1)) return;
+    if (!frame("n2 and o3")) return;
+    Mod &n2 = g_mods[idx("n2")], &o3 = g_mods[idx("o3")];
+    UiBus* b = bus();
+    int tag_of[UIHOOK_MAX_CLIENTS];
+    std::vector<int> extra[2];
+    for (int& t : tag_of) t = -1;
+    tag_of[n2.slot_no] = idx("n2");
+    tag_of[o3.slot_no] = idx("o3");
+    ctx("filling the table");
+    for (int i = 0; i < UIHOOK_MAX_CLIENTS - 2; ++i) {
+        int const s = (i & 1 ? n2 : o3).extra(32 + i, 0);
+        if (!check("full", s >= 0 && s < UIHOOK_MAX_CLIENTS && tag_of[s] < 0, "extra client %d got slot %d", i, s)) return;
+        tag_of[s] = 32 + i;
+        extra[i & 1].push_back(s);
+    }
+    int const over = o3.extra(63, 0);
+    check("full", over == UIHOOK_JOIN_FULL, "a client past 32 returned %d", over);
+    check("full", *b->dispatch_ptr == o3.dispatcher(), "o3 does not drive");
+    unsigned long seed = 20261228;
+    auto rnd = [&seed](unsigned long n) { seed = seed * 1103515245u + 12345u; return (seed >> 16) % n; };
+    long const pool[] = {-2147483647L - 1, 2147483647L, -1000000, 1000000, -2, -1, 0, 0, 0, 1, 2, 1000};
+    int differ = 0;
+    int const rounds = 2000;
+    for (int round = 0; round < rounds; ++round) {
+        ctx("round %d", round);
+        std::vector<int> want;
+        for (int s = 0; s < UIHOOK_MAX_CLIENTS; ++s) {
+            InterlockedExchange(&b->clients[s].order, round % 2 ? pool[rnd(12)] : static_cast<long>(rnd(7)) - 3);
+            uihook_set_enabled(b, s, round % 3 == 0 || rnd(4) != 0);
+            if (b->clients[s].enabled) want.push_back(s);
+        }
+        std::stable_sort(want.begin(), want.end(), [b](int x, int y) { return b->clients[x].order < b->clients[y].order; });
+        std::vector<int> got[2];
+        for (int by = 0; by < 2; ++by) {
+            for (Rec& r : g_rec) r = Rec {};
+            g_seq = 0;
+            if (by == 0) run(g_site);
+            else reinterpret_cast<fn_dispatch>(n2.dispatcher())(&g_renderer);
+            bool once = true;
+            for (int s = 0; s < UIHOOK_MAX_CLIENTS; ++s) {
+                int const calls = g_rec[tag_of[s]].calls;
+                if (calls) got[by].push_back(s);
+                if (calls != (b->clients[s].enabled ? 1 : 0)) once = false;
+            }
+            std::sort(got[by].begin(), got[by].end(), [&](int x, int y) { return g_rec[tag_of[x]].seq < g_rec[tag_of[y]].seq; });
+            check("full", once, "%s: a client was not drawn exactly once, or a disabled one was", by ? "revision 2" : "revision 3");
+            check("full", got[by] == want, "%s: the draw order is not (order, slot)", by ? "revision 2" : "revision 3");
+        }
+        if (got[0] != got[1]) ++differ;
+    }
+    std::printf("  full: %d rounds of 32 clients, revisions 3 and 2 differ in %d\n", rounds, differ);
+    check("full", differ == 0, "revisions 3 and 2 draw differently in %d rounds", differ);
+    for (int s = 0; s < UIHOOK_MAX_CLIENTS; ++s) uihook_set_enabled(b, s, true);
+    for (int s : extra[0]) o3.drop(s);
+    for (int s : extra[1]) n2.drop(s);
+    set_from_outside("n2", 9);
+    set_from_outside("o3", 8);
+    if (!frame("the extra clients gone")) return;
+    unload("o3");
+    unload("n2");
+    frame("all gone");
+}
+
 // ---- driver -------------------------------------------------------------------------------------
-char const* const kScenarios[] = {"first", "same", "revs", "sigblind", "abi1_first", "abi1_after", "dead", "patch", "drain"};
+char const* const kScenarios[] = {"first", "same", "rev1", "order", "revs", "newer", "handback", "live", "full", "sigblind",
+                                   "abi1_first", "abi1_after", "dead", "dead_rev1", "patch", "drain"};
 
 int run_child_scenarios(char** argv) {
     int total_pass = 0, total_fail = 0, bad = 0;
@@ -758,13 +1034,15 @@ int main(int argc, char** argv) {
 
     std::snprintf(g_scenario, sizeof(g_scenario), "%s", argv[4]);
     g_layout_file = argv[3];
-    struct { char const* key; int rev; } const table[] = {
-        {"a1", 1}, {"b1", 1}, {"c1", 1}, {"b2", 2}, {"c3", 3}, {"s1", 1}, {"d1", 1}, {"x0", 0},
+    struct { char const* key; int rev; long order; } const table[] = {
+        {"a3", 3, 0}, {"b3", 3, 0}, {"c3", 3, 0}, {"m3", 3, -10}, {"o3", 3, 5}, {"p3", 3, 5}, {"s3", 3, 0}, {"d3", 3, 0},
+        {"a1", 1, 7}, {"b1", 1, -3}, {"c1", 1, 0}, {"s1", 1, 0}, {"d1", 1, 0}, {"n2", 2, -4}, {"r4", 4, 2}, {"x0", 0, 0},
     };
     for (auto const& t : table) {
         Mod m;
         m.key = t.key;
         m.rev = t.rev;
+        m.order0 = m.order = t.order;
         m.base = std::string("mod_") + t.key + ".dll";
         m.path = std::string(argv[2]) + "\\" + m.base;
         g_mods.push_back(m);
@@ -784,12 +1062,19 @@ int main(int argc, char** argv) {
 
     std::string const sc = g_scenario;
     if (sc == "first") sc_first();
-    else if (sc == "same") sc_matrix({"a1", "b1", "c1"});
-    else if (sc == "revs") sc_matrix({"a1", "b2", "c3"});
+    else if (sc == "same") sc_matrix({"a3", "b3", "c3"});
+    else if (sc == "rev1") sc_matrix({"a1", "b1", "c1"});
+    else if (sc == "order") sc_matrix({"m3", "o3", "p3"});
+    else if (sc == "revs") sc_matrix({"a1", "n2", "o3"});
+    else if (sc == "newer") sc_matrix({"b1", "o3", "r4"});
+    else if (sc == "handback") sc_handback();
+    else if (sc == "live") sc_live();
+    else if (sc == "full") sc_full();
     else if (sc == "sigblind") sc_sigblind();
     else if (sc == "abi1_first") sc_abi1_first();
     else if (sc == "abi1_after") sc_abi1_after();
-    else if (sc == "dead") sc_dead();
+    else if (sc == "dead") sc_dead("d3");
+    else if (sc == "dead_rev1") sc_dead("d1");
     else if (sc == "patch") sc_patch();
     else if (sc == "drain") sc_drain();
     else { std::printf("unknown scenario %s\n", g_scenario); return 2; }

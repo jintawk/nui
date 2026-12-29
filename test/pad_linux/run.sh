@@ -30,10 +30,16 @@ echo "-- route 1: the adapter"
 dis adapter.bin "$ADAPTER"
 
 if [ "$1" = "--self-test" ]; then
-    for fault in OLD_THUNK FIRST_MATCH; do
-        g++ $FLAGS "-DPADHOOK_FAULT_$fault" pad_wrapper.cpp -o "$OUT/pad_wrapper_fault"
-        if (cd "$OUT" && ./pad_wrapper_fault >/dev/null 2>&1) 2>/dev/null; then
-            echo "self-test: PADHOOK_FAULT_$fault was not caught" >&2
+    # each fault: the define, the check that is about it; SEGV: the test must crash (route 0's thunk in the client's slot)
+    for case in OLD_THUNK:SEGV "FIRST_MATCH:scan: two GetState matches"; do
+        fault=${case%%:*}; want=${case#*:}
+        g++ $FLAGS "-DPADHOOK_FAULT_$fault" pad_wrapper.cpp -o "$OUT/pad_wrapper_fault" ||
+            { echo "FAIL [build] PADHOOK_FAULT_$fault did not build" >&2; exit 1; }
+        rc=0; (cd "$OUT" && ./pad_wrapper_fault > fault.log 2>&1) 2>/dev/null || rc=$?
+        if [ "$want" = SEGV ]; then [ $rc = 139 ] && ok=1 || ok=0
+        elif [ $rc != 0 ] && grep -q "^FAIL $want" "$OUT/fault.log"; then ok=1; else ok=0; fi
+        if [ $ok = 0 ]; then
+            echo "self-test: PADHOOK_FAULT_$fault was not caught by its check ($want), exit $rc" >&2
             exit 1
         fi
         echo "self-test: PADHOOK_FAULT_$fault caught"

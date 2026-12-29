@@ -301,4 +301,32 @@ shot {
 }
 
 
+-- 11. A font of the player's system, on a dark window and on a light panel. Which fonts there are
+-- differs from PC to PC, so an addon asks for one and keeps the client's font if it gets nil.
+shot {
+    name = 'sysfont', rect = {24, 24, 884, 394},
+    draw = function(b, c)
+        local function open(size, weight)
+            for _, name in ipairs({'Segoe UI', 'Tahoma', 'Arial', 'DejaVu Sans'}) do
+                local h, m = c.N.font(name, size, weight)
+                if h then return h, m end
+            end
+        end
+        b:window(40, 40, 820, 330, 'System fonts')
+        b:rect(460, 70, 840, 350, 'E8E4D8FF')
+        local y = 76
+        for _, size in ipairs({12, 14, 16, 24}) do
+            local h, m = open(size)
+            if not h then b:text(60, y, m or 'no system font here', DIM) return end
+            b:font(h, 60, y, m.name .. ' ' .. size, WHITE)
+            b:font(h, 60, y + m.height, 'with a shadow', GOLD, true)
+            b:font(h, 480, y, 'Dark text on a light panel', '201810FF')
+            y = y + 2 * m.height + 8
+        end
+        local h = open(16, 700)
+        if h then b:font(h, 60, y, 'and bold', GREEN) end
+    end,
+}
+
+
 return S

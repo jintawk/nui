@@ -9,10 +9,11 @@
 //
 //   test_cache.exe <dir with the DLLs> [--only t1,t2] [--layout layout_nuicache.txt]
 //                  [--dump-layout file] [--d3d8 path\D3D8.dll]
-// Exit 0 when every selected test passes. Tests: layout e1 e2 evict e3c e5 e6 e8 e4 e5real hold.
+// Exit 0 when every selected test passes. Tests: layout e1 e2 evict e3c e5 e6 e8 e4 e5real hold font ld rl gone.
 // hold (nui 1.2.1): nc_hold on the Lua thread keeps an entry another module made through every sweep
 // until it is given back; a key nobody made is NC_FAILED and touches nothing (no create, no purge of
 // unheld entries, no create backoff).
+// font: a module with 1.3.1's NuiCache.h (cache_131), which does not know NC_FONT, beside font pages.
 #include <windows.h>
 #include <psapi.h>
 #include <d3d8.h>
@@ -986,6 +987,93 @@ void t_rl() {
     EXPECT(check_table(g_hdr, "rl end") == 0);
 }
 
+// ---- gone: a texture whose d3d8 has been unloaded is forgotten, not called -----------------------------
+
+void t_gone() {
+    auto* const page = static_cast<void**>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!EXPECT(page != nullptr)) return;
+    std::memcpy(page, g_vtbl, sizeof(g_vtbl));
+    Fake* const ok = new_fake(true);
+    ok->refs = 3;
+    ok->vtbl = page;                              // a vtable outside any image, as a wrapper may make one
+    EXPECT(nc_detail::com_release(ok) == 2 && ok->refs == 2);
+    void* code = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    page[2] = code;                               // its code no longer executable, then unmapped, then the vtable
+    nc_detail::com_release(ok);
+    VirtualFree(code, 0, MEM_RELEASE);
+    nc_detail::com_release(ok);
+    VirtualFree(page, 0, MEM_RELEASE);
+    nc_detail::com_release(ok);
+    ok->vtbl = g_vtbl;
+    EXPECT(ok->refs == 2 && nc_detail::com_release(ok) == 1);
+}
+
+// ---- font: a module of nui 1.3.1 (cache_o) beside font pages, a kind it does not know -------------------
+void t_font() {
+    Fake* D = new_device();
+    Fake* D2 = new_device();
+    LONG const tex0 = g_live_tex;
+    Mod a, o;
+    if (!EXPECT(load(a, "a") && load(o, "o"))) return;
+    EXPECT(a.start(&g_env, "") == 1 && o.start(&g_env, "") == 1);
+    g_hdr = o.header();
+    auto font = [&](std::uint32_t px, std::uint32_t w, std::uint32_t h) { return a.want(NC_FONT, 1, px | 400u << 16, 1, 0xF0, 0xF1, w, h); };
+    // 1. the old module alone runs the sweeps: a held page stays, an unheld one goes after the grace time
+    int const f1 = font(14, 256, 128), f2 = font(16, 256, 256);
+    frame(a, D);
+    void* const held = a.obj(f1);
+    EXPECT(held && a.entry(f1) >= 0 && live_entries(g_hdr, NC_FONT) == 2);
+    a.unwant(f2);
+    int const same = o.want(NC_PICTURE, 1, 14 | 400u << 16, 1, 0xF0, 0xF1, 64, 64);      // a page's key but for the kind
+    int const atlas = want_atlas(o, 6);
+    frame(o, D);
+    EXPECT(o.obj(same) && o.obj(same) != held && o.entry(atlas) >= 0);
+    EXPECT(live_entries(g_hdr, NC_FONT) == 2);
+    advance(LONG(NUICACHE_GRACE_MS) + 100);
+    frame(o, D);
+    EXPECT(live_entries(g_hdr, NC_FONT) == 1);
+    if (!EXPECT(entry_of(g_hdr, held) >= 0 && refs_of(held) == 1)) return;
+    // 2. the unheld budget: 12 pages of 1 MiB, the old module's sweep leaves 8
+    int big[12];
+    for (int k = 0; k < 12; ++k) big[k] = font(20 + k, 512, 512);
+    frame(a, D);
+    for (int h : big) { a.unwant(h); advance(1); }
+    frame(o, D);
+    EXPECT(live_entries(g_hdr, NC_FONT) == 1 + 8 && g_hdr->unheld_bytes == LONG(8u << 20));
+    int const again = font(20 + 11, 512, 512);             // the youngest: still there
+    LONG const creates0 = g_hdr->creates;
+    frame(a, D);
+    EXPECT(a.obj(again) && g_hdr->creates == creates0);
+    a.unwant(again);
+    advance(LONG(NUICACHE_GRACE_MS) + 100);
+    frame(o, D);
+    EXPECT(live_entries(g_hdr, NC_FONT) == 1);
+    // 3. a table full of pages: the old module's new texture is private, and drawn
+    std::vector<int> fill;
+    for (int k = live_entries(g_hdr); k < NUICACHE_ENTRIES; ++k) fill.push_back(font(0x1000 + k, 16, 16));
+    frame(a, D);
+    EXPECT(live_entries(g_hdr) == NUICACHE_ENTRIES);
+    int const late = want_icon(o, 99999);
+    EXPECT(frame(o, D) == 3 && o.entry(late) == -1);
+    o.unwant(late);
+    for (int h : fill) a.unwant(h);
+    // 4. the old module sees the new device first: the pages of the old one go, and are made again
+    frame(o, D2);
+    EXPECT(live_entries(g_hdr, NC_FONT) == 0);
+    frame(a, D2);
+    EXPECT(live_entries(g_hdr, NC_FONT) == 1 && a.obj(f1));
+    EXPECT(check_table(g_hdr, "font") == 0);
+    // 5. the old module is the last one out: it releases the page nobody holds
+    a.stop();
+    unload(a);
+    EXPECT(live_entries(g_hdr, NC_FONT) == 1);
+    o.stop();
+    unload(o);
+    EXPECT(live_entries(g_hdr) == 0 && g_live_tex == tex0 && D->refs == 1 && D2->refs == 1);
+    std::printf("  a 1.3.1 module beside font pages: sweeps, budget, full table, new device, last stop: %d entries, %ld textures left\n",
+                live_entries(g_hdr), g_live_tex - tex0);
+}
+
 // ---- real D3D8 devices (E4 real, E5 real) --------------------------------------------------------
 
 std::string g_d3d8_path;
@@ -1032,7 +1120,13 @@ SIZE_T private_usage() {
     PROCESS_MEMORY_COUNTERS_EX pmc {};
     pmc.cb = sizeof(pmc);
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
-    return pmc.PrivateUsage;
+    if (pmc.PrivateUsage) return pmc.PrivateUsage;
+    // Wine reports 0: the committed private regions, added up
+    SIZE_T total = 0;
+    MEMORY_BASIC_INFORMATION r;
+    for (char* p = nullptr; VirtualQuery(p, &r, sizeof(r)); p = static_cast<char*>(r.BaseAddress) + r.RegionSize)
+        if (r.State == MEM_COMMIT && r.Type == MEM_PRIVATE) total += r.RegionSize;
+    return total;
 }
 
 void real_e5(char const* dll, char const* label) {
@@ -1223,8 +1317,8 @@ int main(int argc, char** argv) {
     }
     struct Test { char const* name; void (*fn)(); };
     Test const tests[] = {{"layout", t_layout}, {"e1", t_e1}, {"e2", t_e2}, {"evict", t_evict}, {"e3c", t_e3c},
-                          {"e5", t_e5}, {"e6", t_e6}, {"e8", t_e8}, {"e4", t_e4}, {"e5real", t_e5real},
-                          {"hold", t_hold}, {"ld", t_ld}, {"rl", t_rl}};
+                          {"e5", t_e5}, {"e6", t_e6}, {"e8", t_e8}, {"font", t_font}, {"e4", t_e4}, {"e5real", t_e5real},
+                          {"hold", t_hold}, {"ld", t_ld}, {"rl", t_rl}, {"gone", t_gone}};
     int failed = 0, ran = 0;
     for (Test const& t : tests) {
         if (!only.empty() && !only.count(t.name)) continue;

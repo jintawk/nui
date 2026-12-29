@@ -1,6 +1,6 @@
 // hook_test.cpp - offline test of UiHook.h against the real FFXiMain.dll code.
 //
-// Loads a COPY of FFXiMain.dll (an unpacked copy, never the install; its DllMain unpacks
+// Loads a COPY of FFXiMain.dll (as shipped, never the one in the install; its DllMain unpacks
 // .text as in game), so the signature is searched in, and the patch written to, the real
 // unpacked EndScene wrapper. The wrapper is then called through an asm harness with a fake
 // renderer whose fake device's vtable slot 0x8C is a recording stub, and every register the

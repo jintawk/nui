@@ -29,14 +29,42 @@ everything after is a revision within it.
   over when it registers; when it leaves, the frame passes to the highest-revision survivor, or to
   nobody. Whichever module drives, it calls every live client's draw through the one frozen
   signature. That is the entire compatibility contract between versions.
+- **Draw order.** Each client has an `order`, a signed number, 0 by default. From revision 2 on, the
+  driver draws the lowest order first, so it is underneath, and equal orders by slot. Revision 1
+  draws by slot and ignores the field. With every order 0 the two are the same.
+  - The driver reads the orders once, at the start of each frame. A client's order can change while it
+    runs, by its own module (`order()` in the Lua module) or by another one, such as an addon that
+    manages the others' windows. The change is one aligned store and counts from the next frame.
+  - A client that is disabled or leaves during a frame, before its turn, is not drawn in it. One that
+    joins or is enabled during a frame is drawn from the next one, also when it takes the slot of one
+    that left.
+  - An order belongs to the registration. It goes when the client leaves, and it stays when the
+    driver changes or when the module that wrote it leaves.
+- **The revisions.**
+
+  | Revision | Whose | What it does |
+  |---|---|---|
+  | 1 | nui 1.0.0 to 1.3.1 | draws by slot |
+  | 2 | a third-party build (Nexus), never a nui release | draws by `order`, then slot |
+  | 3 | nui | the same rule as revision 2; adds nothing to the layout |
+
+  Revision 3 outranks 2, so with both loaded nui's dispatcher drives, and the picture is the same. A
+  later revision has to keep the meaning of `order`, or the picture would depend on which module
+  drives. A build of nui that changes the dispatcher should not take the next number for itself: two
+  different dispatchers under one number would leave the choice between them to load order.
 - Joining needs only that somebody has patched. A module whose own signature search fails, because
   the client was updated and only a newer module knows the new shape, still joins and still draws.
 - A module leaves in `DllMain(DLL_PROCESS_DETACH)`, which hands the frame on before its code is
   unmapped. It takes no lock and waits on nothing, because that runs under the loader lock.
+- A module that leaves through `stop()` or a closing Lua state first waits, for a limited time, until
+  no frame is counted in `in_flight`. A client must return from its draw. If the draw is instead
+  unwound through the dispatcher, by an exception or a `longjmp` that something above it catches, the
+  count can stay raised for the rest of the session. The player then sees every later unload or
+  reload of an addon on the bus wait its full time, about 0.2 seconds or longer.
 - As defence in depth, a dispatcher skips and frees a client whose draw function is no longer inside
   its module's mapped image, and a register replaces an owner whose dispatcher has gone.
 - If a pre-release ABI 1 patch is already on the wrapper, nui never patches over it. `start()`
-  returns `blocked`, with no retry, and nothing is drawn.
+  returns `false` and the reason, with no retry, `status().hook_state` is `blocked`, and nothing is drawn.
 
 The hook is modelled on BroGuyPal's SceneHook, which hooks a different function (inside
 `draw_scene`, under the game's UI rather than over it) and uses a different mapping name. The two
@@ -55,6 +83,7 @@ Entries are keyed by what is in them, never by who asked:
 | `NC_ATLAS` | window style 1 to 8, plus a hash of the install folder |
 | `NC_ITEM_ICON` | item id, plus a hash of the install folder |
 | `NC_PICTURE` | the maximum width and height asked for, plus a 64-bit hash of the file's **contents** |
+| `NC_FONT` | pixel size, weight and character set, plus a hash of the font's own name and its `head` table (which holds a checksum of the file) |
 
 Each kind also carries a pixel-format version, bumped whenever a change to the library alters a
 single output byte of that kind's decode. Two library versions that would decode the same source
